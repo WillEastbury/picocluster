@@ -27,10 +27,10 @@
 
 #include "tls_offload.h"
 
-#include "../../metalserver/userspace/tls/engine.h"
-#include "../../metalserver/userspace/tls/engine_pool.h"
-#include "../../metalserver/userspace/tls/cert.h"
-#include "../../metalserver/userspace/tls/handshake.h"
+#include "tls/engine.h"
+#include "tls/engine_pool.h"
+#include "tls/cert.h"
+#include "tls/handshake.h"
 
 #include <ctype.h>
 #include <errno.h>

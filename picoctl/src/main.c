@@ -2,14 +2,17 @@
  * picoctl — CLI for picokube's Unix-socket control plane.
  *
  * Usage:
- *   picoctl [--sock PATH] version
+ *   picoctl [--sock PATH|--url http://HOST:PORT] version
  *   picoctl [--sock PATH] capsules ls
  *   picoctl [--sock PATH] capsules get NAME
  *   picoctl [--sock PATH] capsules rm  NAME
  *   picoctl [--sock PATH] capsules apply NAME
  *       --uid N --gid N --www PATH --exec PATH [--volume PATH]
- *       [--disabled] [--port PROTO:PORT[:HOST]]...
- *     where PROTO is http|https-passthrough|https-offload.
+ *       [--disabled] [--memory-bytes N] [--cpu-millis N]
+ *       [--storage-bytes N] [--needs LIST]
+ *       [--quiesce-hook PATH] [--resume-hook PATH]
+ *       [--port PROTO:PORT[:HOST[:BIND_PORT]]]...
+ *     where PROTO is http|https-passthrough|https-offload|tcp|udp.
  *
  * Exits 0 on success, 2 on bad usage, 1 on transport / server error.
  */
@@ -22,6 +25,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <netdb.h>
 #include <unistd.h>
 
 #include "capsule.h"
@@ -44,6 +48,32 @@ static int connect_unix(const char *path) {
     return fd;
 }
 
+static int connect_tcp_url(const char *url) {
+    const char *p = url;
+    if (strncmp(p, "http://", 7) == 0) p += 7;
+    const char *colon = strrchr(p, ':');
+    if (!colon || colon == p || colon[1] == '\0') { errno = EINVAL; return -1; }
+    char host[256], port[16];
+    size_t hl = (size_t)(colon - p);
+    if (hl >= sizeof host || strlen(colon + 1) >= sizeof port) { errno = EINVAL; return -1; }
+    memcpy(host, p, hl); host[hl] = '\0';
+    strcpy(port, colon + 1);
+
+    struct addrinfo hints = {0}, *res = NULL, *it;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_UNSPEC;
+    if (getaddrinfo(host, port, &hints, &res) != 0) { errno = EINVAL; return -1; }
+    int fd = -1;
+    for (it = res; it; it = it->ai_next) {
+        fd = socket(it->ai_family, it->ai_socktype | SOCK_CLOEXEC, it->ai_protocol);
+        if (fd < 0) continue;
+        if (connect(fd, it->ai_addr, it->ai_addrlen) == 0) break;
+        close(fd); fd = -1;
+    }
+    freeaddrinfo(res);
+    return fd;
+}
+
 static int write_all(int fd, const void *buf, size_t n) {
     const uint8_t *p = buf;
     while (n) {
@@ -56,13 +86,13 @@ static int write_all(int fd, const void *buf, size_t n) {
 }
 
 /* Returns HTTP status code; body printed via *body / *body_len. */
-static int do_req(const char *sock, const char *method, const char *path,
+static int do_req(const char *endpoint, int use_url, const char *method, const char *path,
                   const void *body, size_t blen,
                   char *resp, size_t resp_cap, size_t *resp_len)
 {
-    int fd = connect_unix(sock);
+    int fd = use_url ? connect_tcp_url(endpoint) : connect_unix(endpoint);
     if (fd < 0) {
-        fprintf(stderr, "picoctl: connect %s: %s\n", sock, strerror(errno));
+        fprintf(stderr, "picoctl: connect %s: %s\n", endpoint, strerror(errno));
         return -1;
     }
     char hdr[512];
@@ -103,38 +133,38 @@ static int do_req(const char *sock, const char *method, const char *path,
 /* Commands                                                            */
 /* ------------------------------------------------------------------ */
 
-static int cmd_version(const char *sock) {
+static int cmd_version(const char *endpoint, int use_url) {
     char body[1024]; size_t bl = 0;
-    int code = do_req(sock, "GET", "/version", NULL, 0, body, sizeof body, &bl);
+    int code = do_req(endpoint, use_url, "GET", "/version", NULL, 0, body, sizeof body, &bl);
     if (code != 200) { fprintf(stderr, "picoctl: HTTP %d\n", code); return 1; }
     fputs(body, stdout);
     return 0;
 }
 
-static int cmd_ls(const char *sock) {
+static int cmd_ls(const char *endpoint, int use_url) {
     char body[65536]; size_t bl = 0;
-    int code = do_req(sock, "GET", "/capsules", NULL, 0, body, sizeof body, &bl);
+    int code = do_req(endpoint, use_url, "GET", "/capsules", NULL, 0, body, sizeof body, &bl);
     if (code != 200) { fprintf(stderr, "picoctl: HTTP %d\n", code); return 1; }
     fputs(body, stdout);
     return 0;
 }
 
-static int cmd_get(const char *sock, const char *name) {
+static int cmd_get(const char *endpoint, int use_url, const char *name) {
     char path[320];
     snprintf(path, sizeof path, "/capsules/%s", name);
     char body[8192]; size_t bl = 0;
-    int code = do_req(sock, "GET", path, NULL, 0, body, sizeof body, &bl);
+    int code = do_req(endpoint, use_url, "GET", path, NULL, 0, body, sizeof body, &bl);
     if (code == 404) { fprintf(stderr, "picoctl: no such capsule: %s\n", name); return 1; }
     if (code != 200) { fprintf(stderr, "picoctl: HTTP %d: %s", code, body); return 1; }
     fputs(body, stdout);
     return 0;
 }
 
-static int cmd_rm(const char *sock, const char *name) {
+static int cmd_rm(const char *endpoint, int use_url, const char *name) {
     char path[320];
     snprintf(path, sizeof path, "/capsules/%s", name);
     char body[1024]; size_t bl = 0;
-    int code = do_req(sock, "DELETE", path, NULL, 0, body, sizeof body, &bl);
+    int code = do_req(endpoint, use_url, "DELETE", path, NULL, 0, body, sizeof body, &bl);
     if (code == 404) { fprintf(stderr, "picoctl: no such capsule: %s\n", name); return 1; }
     if (code != 200) { fprintf(stderr, "picoctl: HTTP %d: %s", code, body); return 1; }
     fputs(body, stdout);
@@ -152,26 +182,58 @@ static int parse_listener(const char *spec, capsule_listener_t *out) {
     if      (strcmp(proto, "http") == 0)               out->proto = CAPSULE_PROTO_HTTP;
     else if (strcmp(proto, "https-passthrough") == 0)  out->proto = CAPSULE_PROTO_HTTPS_PASSTHRU;
     else if (strcmp(proto, "https-offload") == 0)      out->proto = CAPSULE_PROTO_HTTPS_OFFLOAD;
+    else if (strcmp(proto, "tcp") == 0)                out->proto = CAPSULE_PROTO_TCP;
+    else if (strcmp(proto, "udp") == 0)                out->proto = CAPSULE_PROTO_UDP;
     else return -1;
 
     const char *port_str = colon1 + 1;
     const char *colon2 = strchr(port_str, ':');
+    const char *colon3 = colon2 ? strchr(colon2 + 1, ':') : NULL;
     char *end = NULL;
     long p = strtol(port_str, &end, 10);
     if (!end || (colon2 && end != colon2) || (!colon2 && *end) || p <= 0 || p > 65535)
         return -1;
     out->port = (uint16_t)p;
+    out->bind_port = out->port;
 
     out->host[0] = '\0';
     if (colon2) {
         const char *host = colon2 + 1;
-        if (strlen(host) > CAPSULE_NAME_MAX) return -1;
-        strcpy(out->host, host);
+        size_t hlen = colon3 ? (size_t)(colon3 - host) : strlen(host);
+        if (hlen > CAPSULE_NAME_MAX) return -1;
+        memcpy(out->host, host, hlen);
+        out->host[hlen] = '\0';
+    }
+    if (colon3) {
+        if (out->proto != CAPSULE_PROTO_TCP && out->proto != CAPSULE_PROTO_UDP) return -1;
+        long bp = strtol(colon3 + 1, &end, 10);
+        if (!end || *end || bp <= 0 || bp > 65535) return -1;
+        out->bind_port = (uint16_t)bp;
     }
     return 0;
 }
 
-static int cmd_apply(const char *sock, int argc, char **argv) {
+static int parse_u32_arg(const char *s, uint32_t *out) {
+    if (!s || !*s) return -1;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno || !end || *end || v > UINT32_MAX) return -1;
+    *out = (uint32_t)v;
+    return 0;
+}
+
+static int parse_u64_arg(const char *s, uint64_t *out) {
+    if (!s || !*s) return -1;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno || !end || *end) return -1;
+    *out = (uint64_t)v;
+    return 0;
+}
+
+static int cmd_apply(const char *endpoint, int use_url, int argc, char **argv) {
     /* argv[0] is the capsule name; remaining are options. */
     if (argc < 1) { fprintf(stderr, "picoctl: apply needs NAME\n"); return 2; }
     const char *name = argv[0];
@@ -191,6 +253,12 @@ static int cmd_apply(const char *sock, int argc, char **argv) {
         {"volume",   required_argument, 0, 'v'},
         {"disabled", no_argument,       0, 'D'},
         {"port",     required_argument, 0, 'p'},
+        {"cpu-millis",    required_argument, 0, 1000},
+        {"memory-bytes",  required_argument, 0, 1001},
+        {"storage-bytes", required_argument, 0, 1002},
+        {"needs",         required_argument, 0, 1003},
+        {"quiesce-hook",  required_argument, 0, 1004},
+        {"resume-hook",   required_argument, 0, 1005},
         {0,0,0,0},
     };
 
@@ -205,8 +273,12 @@ static int cmd_apply(const char *sock, int argc, char **argv) {
     int opt, idx;
     while ((opt = getopt_long(new_argc, new_argv, "", longs, &idx)) != -1) {
         switch (opt) {
-        case 'u': c.uid = (uint32_t)strtoul(optarg, NULL, 10); break;
-        case 'g': c.gid = (uint32_t)strtoul(optarg, NULL, 10); break;
+        case 'u':
+            if (parse_u32_arg(optarg, &c.uid) != 0) { fprintf(stderr, "bad uid\n"); free(new_argv); return 2; }
+            break;
+        case 'g':
+            if (parse_u32_arg(optarg, &c.gid) != 0) { fprintf(stderr, "bad gid\n"); free(new_argv); return 2; }
+            break;
         case 'w':
             if (strlen(optarg) > CAPSULE_PATH_MAX) { fprintf(stderr, "www too long\n"); free(new_argv); return 2; }
             strcpy(c.wwwroot, optarg); break;
@@ -217,6 +289,24 @@ static int cmd_apply(const char *sock, int argc, char **argv) {
             if (strlen(optarg) > CAPSULE_PATH_MAX) { fprintf(stderr, "volume too long\n"); free(new_argv); return 2; }
             strcpy(c.volume, optarg); break;
         case 'D': c.flags &= (uint8_t)~CAPSULE_FLAG_ENABLED; break;
+        case 1000:
+            if (parse_u32_arg(optarg, &c.cpu_millis) != 0) { fprintf(stderr, "bad cpu millis\n"); free(new_argv); return 2; }
+            break;
+        case 1001:
+            if (parse_u64_arg(optarg, &c.memory_bytes) != 0) { fprintf(stderr, "bad memory bytes\n"); free(new_argv); return 2; }
+            break;
+        case 1002:
+            if (parse_u64_arg(optarg, &c.storage_bytes) != 0) { fprintf(stderr, "bad storage bytes\n"); free(new_argv); return 2; }
+            break;
+        case 1003:
+            if (strlen(optarg) > CAPSULE_NEEDS_MAX) { fprintf(stderr, "needs too long\n"); free(new_argv); return 2; }
+            strcpy(c.needs, optarg); break;
+        case 1004:
+            if (strlen(optarg) > CAPSULE_PATH_MAX) { fprintf(stderr, "quiesce hook too long\n"); free(new_argv); return 2; }
+            strcpy(c.quiesce_hook, optarg); break;
+        case 1005:
+            if (strlen(optarg) > CAPSULE_PATH_MAX) { fprintf(stderr, "resume hook too long\n"); free(new_argv); return 2; }
+            strcpy(c.resume_hook, optarg); break;
         case 'p':
             if (c.num_listeners >= CAPSULE_LISTENERS_MAX) {
                 fprintf(stderr, "too many --port specs\n"); free(new_argv); return 2;
@@ -242,7 +332,7 @@ static int cmd_apply(const char *sock, int argc, char **argv) {
     char path[320];
     snprintf(path, sizeof path, "/capsules/%s", name);
     char body[8192]; size_t bl = 0;
-    int code = do_req(sock, "PUT", path, enc, elen, body, sizeof body, &bl);
+    int code = do_req(endpoint, use_url, "PUT", path, enc, elen, body, sizeof body, &bl);
     if (code != 200 && code != 201) {
         fprintf(stderr, "picoctl: HTTP %d: %s", code, body); return 1;
     }
@@ -425,25 +515,28 @@ static void print_help(FILE *f) {
         "picoctl — picocluster control CLI\n"
         "\n"
         "Usage:\n"
-        "  picoctl [--sock PATH] version\n"
-        "  picoctl [--sock PATH] capsules ls\n"
-        "  picoctl [--sock PATH] capsules get  NAME\n"
-        "  picoctl [--sock PATH] capsules rm   NAME\n"
-        "  picoctl [--sock PATH] capsules apply NAME\n"
+        "  picoctl [--sock PATH|--url http://HOST:PORT] version\n"
+        "  picoctl [--sock PATH|--url http://HOST:PORT] capsules ls\n"
+        "  picoctl [--sock PATH|--url http://HOST:PORT] capsules get  NAME\n"
+        "  picoctl [--sock PATH|--url http://HOST:PORT] capsules rm   NAME\n"
+        "  picoctl [--sock PATH|--url http://HOST:PORT] capsules apply NAME\n"
         "         --uid N --gid N --www PATH --exec PATH\n"
         "         [--volume PATH] [--disabled]\n"
-        "         [--port PROTO:PORT[:HOST]]...\n"
+        "         [--cpu-millis N] [--memory-bytes N] [--storage-bytes N]\n"
+        "         [--needs LIST] [--quiesce-hook PATH] [--resume-hook PATH]\n"
+        "         [--port PROTO:PORT[:HOST[:BIND_PORT]]]...\n"
         "\n"
         "  picoctl [--artifact-root PATH] artifact push DIR\n"
         "  picoctl [--artifact-root PATH] artifact ls\n"
         "  picoctl [--artifact-root PATH] artifact rm DIGEST\n"
         "\n"
-        "  PROTO is one of: http, https-passthrough, https-offload\n",
+        "  PROTO is one of: http, https-passthrough, https-offload, tcp, udp\n",
         f);
 }
 
 int main(int argc, char **argv) {
     const char *sock = PICOCTL_DEFAULT_SOCK;
+    const char *url = NULL;
     const char *artifact_root = ART_ROOT_DEFAULT;
 
     /* Pre-scan for --sock and --artifact-root. */
@@ -451,6 +544,10 @@ int main(int argc, char **argv) {
     while (i < argc && argv[i][0] == '-') {
         if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) {
             sock = argv[i + 1];
+            url = NULL;
+            i += 2;
+        } else if (strcmp(argv[i], "--url") == 0 && i + 1 < argc) {
+            url = argv[i + 1];
             i += 2;
         } else if (strcmp(argv[i], "--artifact-root") == 0 && i + 1 < argc) {
             artifact_root = argv[i + 1];
@@ -467,21 +564,23 @@ int main(int argc, char **argv) {
 
     if (i >= argc) { print_help(stderr); return 2; }
     const char *cmd = argv[i++];
+    const char *endpoint = url ? url : sock;
+    int use_url = url != NULL;
 
-    if (strcmp(cmd, "version") == 0) return cmd_version(sock);
+    if (strcmp(cmd, "version") == 0) return cmd_version(endpoint, use_url);
     if (strcmp(cmd, "capsules") == 0) {
         if (i >= argc) { print_help(stderr); return 2; }
         const char *sub = argv[i++];
-        if (strcmp(sub, "ls") == 0)    return cmd_ls(sock);
+        if (strcmp(sub, "ls") == 0)    return cmd_ls(endpoint, use_url);
         if (strcmp(sub, "get") == 0) {
             if (i >= argc) { print_help(stderr); return 2; }
-            return cmd_get(sock, argv[i]);
+            return cmd_get(endpoint, use_url, argv[i]);
         }
         if (strcmp(sub, "rm") == 0) {
             if (i >= argc) { print_help(stderr); return 2; }
-            return cmd_rm(sock, argv[i]);
+            return cmd_rm(endpoint, use_url, argv[i]);
         }
-        if (strcmp(sub, "apply") == 0) return cmd_apply(sock, argc - i, argv + i);
+        if (strcmp(sub, "apply") == 0) return cmd_apply(endpoint, use_url, argc - i, argv + i);
         fprintf(stderr, "picoctl: unknown subcommand: capsules %s\n", sub);
         return 2;
     }

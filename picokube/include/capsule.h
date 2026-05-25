@@ -18,9 +18,12 @@
  *     [num_listeners:1]
  *     listeners[num_listeners]:
  *       [proto:1]                        (0=http, 1=https-passthrough,
- *                                         2=https-offload)
- *       [port:2]
- *       [host_len:1][host:..]            (vhost for routing, may be empty)
+ *                                         2=https-offload, 3=tcp, 4=udp)
+ *       [port:2]                         (capsule-local target port)
+ *       [host_len:1][host:..]            (vhost for HTTP/TLS, bind host for tcp/udp)
+ *     optional extension tail:
+ *       [ext_magic:2 = 0x5843]["capsule extension TLVs"...]
+ *       TLV: [tag:1][len:1][value:len]
  */
 #ifndef PICOKUBE_CAPSULE_H
 #define PICOKUBE_CAPSULE_H
@@ -31,30 +34,44 @@
 
 #define CAPSULE_MAGIC          0xCA70
 #define CAPSULE_VERSION        1
+#define CAPSULE_EXT_MAGIC      0x5843
 #define CAPSULE_FLAG_ENABLED   0x01
 
 #define CAPSULE_NAME_MAX        63
 #define CAPSULE_PATH_MAX       255
+#define CAPSULE_NEEDS_MAX      127
 #define CAPSULE_LISTENERS_MAX    8
 
 #define CAPSULE_PROTO_HTTP             0
 #define CAPSULE_PROTO_HTTPS_PASSTHRU   1
 #define CAPSULE_PROTO_HTTPS_OFFLOAD    2
+#define CAPSULE_PROTO_TCP              3
+#define CAPSULE_PROTO_UDP              4
+
+#define CAPSULE_MEMORY_DEFAULT_BYTES   (256ull << 20)
+#define CAPSULE_MEMORY_MIN_BYTES       (16ull  << 20)
 
 typedef struct {
     uint8_t  proto;
-    uint16_t port;
-    char     host[CAPSULE_NAME_MAX + 1];   /* may be empty */
+    uint16_t port;                         /* capsule-local target port */
+    uint16_t bind_port;                    /* tcp/udp public port; 0 = port */
+    char     host[CAPSULE_NAME_MAX + 1];   /* vhost, or bind host for tcp/udp */
 } capsule_listener_t;
 
 typedef struct {
     uint8_t  flags;
     uint32_t uid;
     uint32_t gid;
+    uint32_t cpu_millis;                   /* 0 = unset/declarative */
+    uint64_t memory_bytes;                 /* 0 = default */
+    uint64_t storage_bytes;                /* 0 = unset/declarative */
     char     name[CAPSULE_NAME_MAX + 1];
     char     wwwroot[CAPSULE_PATH_MAX + 1];
     char     volume[CAPSULE_PATH_MAX + 1];   /* "" = no volume */
     char     exec[CAPSULE_PATH_MAX + 1];
+    char     needs[CAPSULE_NEEDS_MAX + 1];       /* comma-separated capabilities */
+    char     quiesce_hook[CAPSULE_PATH_MAX + 1]; /* "" = none */
+    char     resume_hook[CAPSULE_PATH_MAX + 1];  /* "" = none */
     uint8_t  num_listeners;
     capsule_listener_t listeners[CAPSULE_LISTENERS_MAX];
 } capsule_t;

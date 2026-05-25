@@ -91,18 +91,29 @@ static int json_escape(const char *in, char *out, size_t cap) {
 
 static int capsule_to_json(const capsule_t *c, char *out, size_t cap) {
     char name_e[256], www_e[1024], vol_e[1024], exec_e[1024];
+    char needs_e[256], quiesce_e[1024], resume_e[1024];
     if (json_escape(c->name,    name_e, sizeof name_e) < 0) return -1;
     if (json_escape(c->wwwroot, www_e,  sizeof www_e)  < 0) return -1;
     if (json_escape(c->volume,  vol_e,  sizeof vol_e)  < 0) return -1;
     if (json_escape(c->exec,    exec_e, sizeof exec_e) < 0) return -1;
+    if (json_escape(c->needs,   needs_e, sizeof needs_e) < 0) return -1;
+    if (json_escape(c->quiesce_hook, quiesce_e, sizeof quiesce_e) < 0) return -1;
+    if (json_escape(c->resume_hook,  resume_e,  sizeof resume_e)  < 0) return -1;
 
     int n = snprintf(out, cap,
         "{\"name\":\"%s\",\"uid\":%u,\"gid\":%u,\"enabled\":%s,"
         "\"wwwroot\":\"%s\",\"volume\":\"%s\",\"exec\":\"%s\","
+        "\"resources\":{\"cpu_millis\":%u,\"memory_bytes\":%llu,"
+        "\"storage_bytes\":%llu,\"needs\":\"%s\"},"
+        "\"hooks\":{\"quiesce\":\"%s\",\"resume\":\"%s\"},"
         "\"listeners\":[",
         name_e, c->uid, c->gid,
         (c->flags & CAPSULE_FLAG_ENABLED) ? "true" : "false",
-        www_e, vol_e, exec_e);
+        www_e, vol_e, exec_e,
+        c->cpu_millis,
+        (unsigned long long)c->memory_bytes,
+        (unsigned long long)c->storage_bytes,
+        needs_e, quiesce_e, resume_e);
     if (n < 0 || (size_t)n >= cap) return -1;
     size_t off = (size_t)n;
 
@@ -112,10 +123,12 @@ static int capsule_to_json(const capsule_t *c, char *out, size_t cap) {
         if (json_escape(l->host, host_e, sizeof host_e) < 0) return -1;
         const char *proto = (l->proto == CAPSULE_PROTO_HTTP) ? "http"
                         : (l->proto == CAPSULE_PROTO_HTTPS_PASSTHRU) ? "https-passthrough"
-                        : "https-offload";
+                        : (l->proto == CAPSULE_PROTO_HTTPS_OFFLOAD) ? "https-offload"
+                        : (l->proto == CAPSULE_PROTO_TCP) ? "tcp"
+                        : "udp";
         n = snprintf(out + off, cap - off,
-            "%s{\"proto\":\"%s\",\"port\":%u,\"host\":\"%s\"}",
-            i ? "," : "", proto, l->port, host_e);
+            "%s{\"proto\":\"%s\",\"port\":%u,\"host\":\"%s\",\"bind_port\":%u}",
+            i ? "," : "", proto, l->port, host_e, l->bind_port);
         if (n < 0 || (size_t)(off + n) >= cap) return -1;
         off += (size_t)n;
     }
@@ -223,7 +236,7 @@ static void handle_capsules_list(int fd) {
                         buf, sizeof buf, &got) != PICOWAL_API_OK) continue;
         capsule_t c;
         if (capsule_decode(buf, got, &c) != 0) continue;
-        char one[2048];
+        char one[4096];
         if (capsule_to_json(&c, one, sizeof one) < 0) continue;
         /* strip trailing newline added by capsule_to_json */
         size_t ol = strlen(one);
@@ -253,7 +266,7 @@ static void handle_capsule_get(int fd, const char *name) {
     /* Defence in depth: if a name collision yielded a different
      * stored name on the same card id, treat it as 404. */
     if (strcmp(c.name, name) != 0) { send_404(fd); return; }
-    char out[2048];
+    char out[4096];
     if (capsule_to_json(&c, out, sizeof out) < 0) { send_500(fd, "json"); return; }
     send_json(fd, 200, "OK", out);
 }
@@ -271,7 +284,7 @@ static void handle_capsule_put(int fd, const char *name,
     picowal_api_status_t st = picowal_put(g_state, PICOKUBE_PACK_CAPSULES,
                                           cid, body, (uint32_t)blen);
     if (st != PICOWAL_API_OK) { send_500(fd, "put"); return; }
-    char out[2048];
+    char out[4096];
     if (capsule_to_json(&c, out, sizeof out) < 0) { send_500(fd, "json"); return; }
     send_json(fd, 200, "OK", out);
 }
