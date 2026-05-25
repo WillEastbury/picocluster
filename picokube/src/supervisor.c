@@ -1,0 +1,678 @@
+/*
+ * supervisor.c — picokube fork+exec+reap reconciler.
+ *
+ * Lifecycle states per slot:
+ *   EMPTY       — slot free
+ *   BACKING_OFF — waiting for backoff_until_ms before next spawn
+ *   RUNNING     — pid is alive
+ *   TERMINATING — SIGTERM sent, waiting for exit (then SIGKILL after grace)
+ *
+ * Card change detection: we hash the encoded card bytes (FNV1a 64).
+ * Any hash change while enabled triggers terminate + respawn. Enable
+ * and disable transitions are explicit. Generation counter increments
+ * on every desired-state change for a slot so a late SIGCHLD on a
+ * stale pid can't overwrite newer state.
+ *
+ * Adopted rubber-duck findings (R1..R15 of the spawn critique):
+ *   - prctl(NO_NEW_PRIVS) BEFORE drop priv (R3)
+ *   - setgroups(0,NULL) before setresgid (R2)
+ *   - log fd opened in parent with O_NOFOLLOW|O_CLOEXEC, fchown'd,
+ *     dup2'd in child BEFORE close-fds sweep (R1, R6)
+ *   - close-on-exec error pipe so we can distinguish setup/exec
+ *     failure from successful spawn (R4)
+ *   - SIGCHLD blocked on every thread, drained via signalfd in
+ *     supervisor loop, plus unconditional waitpid(-1, WNOHANG) (R5)
+ *   - process-group kill (kill(-pid, ...)) since we setsid() (R11)
+ *   - CLOCK_MONOTONIC for all timing (R13)
+ *   - exec/wwwroot/volume validated before fork (R12)
+ *   - explicit TERMINATING state (R8) + generation counter (R10)
+ */
+
+#define _DEFAULT_SOURCE
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <pwd.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/poll.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/signalfd.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include <grp.h>
+
+#include "picowald.h"
+#include "picokube.h"
+#include "capsule.h"
+#include "supervisor.h"
+
+#define MAX_PROCS               64
+#define RECONCILE_INTERVAL_MS 2000
+#define TERM_GRACE_MS         5000
+#define BACKOFF_MIN_MS        1000
+#define BACKOFF_MAX_MS       60000
+#define UPTIME_RESET_MS      60000
+#define LOG_DIR              "/tmp/picocluster-logs"   /* overridable later */
+
+typedef enum {
+    SLOT_EMPTY = 0,
+    SLOT_BACKING_OFF,
+    SLOT_RUNNING,
+    SLOT_TERMINATING,
+} slot_state_t;
+
+typedef struct {
+    slot_state_t state;
+    uint32_t     card_id;
+    uint64_t     generation;          /* bumped on every desired change   */
+    uint64_t     card_hash;           /* hash of last encoded card bytes  */
+    pid_t        pid;                 /* 0 unless RUNNING or TERMINATING  */
+    char         name[CAPSULE_NAME_MAX + 1];
+    uint64_t     start_ms;            /* CLOCK_MONOTONIC                  */
+    uint64_t     backoff_until_ms;
+    uint64_t     terminate_deadline_ms;
+    int          restart_count;
+    int          last_exit_status;    /* WIFEXITED -> WEXITSTATUS, else -signum */
+    uint64_t     last_exit_ms;
+} proc_slot_t;
+
+static proc_slot_t   g_procs[MAX_PROCS];
+static pthread_mutex_t g_procs_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static pthread_t  g_thread;
+static int        g_signalfd  = -1;
+static int        g_stopfd[2] = {-1, -1};
+static volatile int g_running = 0;
+static picowal_t *g_state;
+
+/* ------------------------------------------------------------------ */
+/* Utility                                                            */
+/* ------------------------------------------------------------------ */
+
+static uint64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static uint64_t fnv1a64(const void *buf, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    const uint8_t *p = buf;
+    for (size_t i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static proc_slot_t *slot_find_by_card(uint32_t card_id) {
+    for (int i = 0; i < MAX_PROCS; i++) {
+        if (g_procs[i].state != SLOT_EMPTY && g_procs[i].card_id == card_id)
+            return &g_procs[i];
+    }
+    return NULL;
+}
+
+static proc_slot_t *slot_find_by_pid(pid_t pid) {
+    if (pid <= 0) return NULL;
+    for (int i = 0; i < MAX_PROCS; i++) {
+        if (g_procs[i].pid == pid && g_procs[i].state != SLOT_EMPTY)
+            return &g_procs[i];
+    }
+    return NULL;
+}
+
+static proc_slot_t *slot_alloc(void) {
+    for (int i = 0; i < MAX_PROCS; i++)
+        if (g_procs[i].state == SLOT_EMPTY) return &g_procs[i];
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Pre-spawn validation                                               */
+/* ------------------------------------------------------------------ */
+
+static int validate_runtime(const capsule_t *c, char *err, size_t errcap) {
+    struct stat st;
+    if (stat(c->exec, &st) != 0) {
+        snprintf(err, errcap, "exec %s: %s", c->exec, strerror(errno)); return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        snprintf(err, errcap, "exec %s: not a regular file", c->exec); return -1;
+    }
+    if (access(c->exec, X_OK) != 0) {
+        snprintf(err, errcap, "exec %s: not executable", c->exec); return -1;
+    }
+    if (stat(c->wwwroot, &st) != 0) {
+        snprintf(err, errcap, "wwwroot %s: %s", c->wwwroot, strerror(errno)); return -1;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        snprintf(err, errcap, "wwwroot %s: not a directory", c->wwwroot); return -1;
+    }
+    if (c->volume[0]) {
+        /* Volume need not exist (capsule may create it), but its parent
+         * must. Walk back to parent dir. */
+        char tmp[CAPSULE_PATH_MAX + 1];
+        snprintf(tmp, sizeof tmp, "%s", c->volume);
+        char *slash = strrchr(tmp, '/');
+        if (slash && slash != tmp) {
+            *slash = '\0';
+            if (stat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) {
+                snprintf(err, errcap, "volume parent %s: missing", tmp); return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Log file open (parent side, root)                                  */
+/* ------------------------------------------------------------------ */
+
+static int open_log_for(const capsule_t *c) {
+    (void)mkdir(LOG_DIR, 0750);
+    char path[512];
+    snprintf(path, sizeof path, "%s/%s.log", LOG_DIR, c->name);
+    int fd = open(path,
+                  O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW,
+                  0640);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd); return -1;
+    }
+    if (fchown(fd, (uid_t)c->uid, (gid_t)c->gid) != 0) {
+        /* Non-fatal if we're not root — keep going. */
+    }
+    return fd;
+}
+
+/* ------------------------------------------------------------------ */
+/* Child setup + exec                                                 */
+/* ------------------------------------------------------------------ */
+
+/* Write errno to err_fd then _exit. */
+static void child_die(int err_fd, const char *tag, int e) {
+    char buf[128];
+    int n = snprintf(buf, sizeof buf, "%s:%d\n", tag, e);
+    if (n > 0) (void)!write(err_fd, buf, (size_t)n);
+    _exit(127);
+}
+
+static void close_extra_fds(int keep_log_fd, int keep_err_fd) {
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) {
+        for (int fd = 3; fd < 1024; fd++) {
+            if (fd != keep_log_fd && fd != keep_err_fd) (void)close(fd);
+        }
+        return;
+    }
+    struct dirent *de;
+    int dfd = dirfd(d);
+    while ((de = readdir(d)) != NULL) {
+        if (!isdigit((unsigned char)de->d_name[0])) continue;
+        int fd = atoi(de->d_name);
+        if (fd <= 2) continue;
+        if (fd == dfd) continue;
+        if (fd == keep_log_fd || fd == keep_err_fd) continue;
+        (void)close(fd);
+    }
+    closedir(d);
+}
+
+/* Build argv. Returns NULL-terminated array; caller frees the array
+ * but not the strings (which point into static buffers we accept as
+ * leaking into the child since exec replaces the address space). */
+static char **build_argv(const capsule_t *c, char *port_bufs[CAPSULE_LISTENERS_MAX]) {
+    static const int FIXED_MAX = 32;
+    char **argv = calloc((size_t)(FIXED_MAX + 2 * CAPSULE_LISTENERS_MAX), sizeof *argv);
+    if (!argv) return NULL;
+    int n = 0;
+    argv[n++] = (char *)c->exec;
+    argv[n++] = (char *)"--www";
+    argv[n++] = (char *)c->wwwroot;
+    if (c->volume[0]) {
+        argv[n++] = (char *)"--volume";
+        argv[n++] = (char *)c->volume;
+    }
+    for (uint8_t i = 0; i < c->num_listeners; i++) {
+        const capsule_listener_t *l = &c->listeners[i];
+        const char *proto = (l->proto == CAPSULE_PROTO_HTTP) ? "http"
+                          : (l->proto == CAPSULE_PROTO_HTTPS_PASSTHRU) ? "https-passthrough"
+                          : "https-offload";
+        char *buf = malloc(128);
+        if (!buf) { free(argv); return NULL; }
+        if (l->host[0])
+            snprintf(buf, 128, "%s:%u:%s", proto, l->port, l->host);
+        else
+            snprintf(buf, 128, "%s:%u", proto, l->port);
+        port_bufs[i] = buf;
+        argv[n++] = (char *)"--port";
+        argv[n++] = buf;
+    }
+    argv[n] = NULL;
+    return argv;
+}
+
+static char **build_envp(const capsule_t *c) {
+    static const int N = 6;
+    char **e = calloc((size_t)N + 1, sizeof *e);
+    if (!e) return NULL;
+    char *path = strdup("PATH=/usr/local/bin:/usr/bin:/bin");
+    char *home = malloc(CAPSULE_PATH_MAX + 8);
+    char *user = malloc(64), *logname = malloc(64), *shell = strdup("SHELL=/bin/sh");
+    char *tz   = strdup("TZ=UTC");
+    if (!path || !home || !user || !logname || !shell || !tz) {
+        free(path); free(home); free(user); free(logname); free(shell); free(tz); free(e);
+        return NULL;
+    }
+    snprintf(home,    CAPSULE_PATH_MAX + 8, "HOME=%s", c->wwwroot);
+    snprintf(user,    64, "USER=cap-%u", c->uid);
+    snprintf(logname, 64, "LOGNAME=cap-%u", c->uid);
+    int n = 0;
+    e[n++] = path; e[n++] = home; e[n++] = user;
+    e[n++] = logname; e[n++] = shell; e[n++] = tz;
+    e[n] = NULL;
+    return e;
+}
+
+static pid_t spawn_capsule(const capsule_t *c, char *err, size_t errcap) {
+    char vbuf[256];
+    if (validate_runtime(c, vbuf, sizeof vbuf) != 0) {
+        snprintf(err, errcap, "%s", vbuf);
+        return -1;
+    }
+
+    int log_fd = open_log_for(c);
+    if (log_fd < 0) {
+        snprintf(err, errcap, "open log: %s", strerror(errno));
+        return -1;
+    }
+    int errp[2];
+    if (pipe2(errp, O_CLOEXEC) != 0) {
+        snprintf(err, errcap, "pipe2: %s", strerror(errno));
+        close(log_fd); return -1;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        snprintf(err, errcap, "fork: %s", strerror(errno));
+        close(log_fd); close(errp[0]); close(errp[1]);
+        return -1;
+    }
+
+    if (pid == 0) {
+        /* ---------------- child ---------------- */
+        close(errp[0]);
+        int efd = errp[1];
+
+        if (setsid() < 0) child_die(efd, "setsid", errno);
+
+        /* dup the log fd to stdin(null)/stdout/stderr first, before
+         * the sweep closes everything. */
+        int dn = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (dn < 0)             child_die(efd, "open_devnull", errno);
+        if (dup2(dn, 0) < 0)    child_die(efd, "dup2_stdin",  errno);
+        if (dup2(log_fd, 1) < 0) child_die(efd, "dup2_stdout", errno);
+        if (dup2(log_fd, 2) < 0) child_die(efd, "dup2_stderr", errno);
+        close(dn); close(log_fd);
+
+        /* Unblock signals — child inherits the parent's blocked mask. */
+        sigset_t empty; sigemptyset(&empty);
+        if (sigprocmask(SIG_SETMASK, &empty, NULL) != 0)
+            child_die(efd, "sigprocmask", errno);
+
+        /* Apply rlimits before privilege drop so RLIMIT_NPROC counts
+         * against the new real UID. */
+        struct rlimit rl;
+        rl.rlim_cur = rl.rlim_max = 0;            setrlimit(RLIMIT_CORE,  &rl);
+        rl.rlim_cur = rl.rlim_max = 1024;          setrlimit(RLIMIT_NOFILE, &rl);
+        rl.rlim_cur = rl.rlim_max = 64;            setrlimit(RLIMIT_NPROC,  &rl);
+        rl.rlim_cur = rl.rlim_max = 256ul<<20;     setrlimit(RLIMIT_AS,     &rl);
+        rl.rlim_cur = rl.rlim_max = 1ul<<30;       setrlimit(RLIMIT_FSIZE,  &rl);
+
+        /* PR_SET_NO_NEW_PRIVS before drop priv (R3). */
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+            child_die(efd, "no_new_privs", errno);
+
+        /* Clear supplementary groups (R2). Best-effort if not root. */
+        (void)setgroups(0, NULL);
+
+        if (setresgid((gid_t)c->gid, (gid_t)c->gid, (gid_t)c->gid) != 0) {
+            if (errno != EPERM) child_die(efd, "setresgid", errno);
+        }
+        if (setresuid((uid_t)c->uid, (uid_t)c->uid, (uid_t)c->uid) != 0) {
+            if (errno != EPERM) child_die(efd, "setresuid", errno);
+        }
+
+        if (chdir(c->wwwroot) != 0)
+            child_die(efd, "chdir", errno);
+
+        /* Close anything else we still have (the error pipe stays
+         * because it's O_CLOEXEC and will close automatically on
+         * successful execve). */
+        close_extra_fds(-1, efd);
+
+        char *port_bufs[CAPSULE_LISTENERS_MAX] = {0};
+        char **argv = build_argv(c, port_bufs);
+        char **envp = build_envp(c);
+        if (!argv || !envp) child_die(efd, "argv_envp", ENOMEM);
+
+        execve(c->exec, argv, envp);
+        child_die(efd, "execve", errno);
+    }
+
+    /* ---------------- parent ---------------- */
+    close(errp[1]);
+    close(log_fd);
+
+    /* Best-effort: drain any immediate child error within 100 ms. */
+    struct pollfd pf = { .fd = errp[0], .events = POLLIN };
+    int pr = poll(&pf, 1, 100);
+    if (pr > 0 && (pf.revents & POLLIN)) {
+        char buf[256];
+        ssize_t r = read(errp[0], buf, sizeof buf - 1);
+        if (r > 0) {
+            buf[r] = '\0';
+            /* strip trailing newline */
+            while (r > 0 && (buf[r - 1] == '\n' || buf[r - 1] == '\r')) buf[--r] = '\0';
+            snprintf(err, errcap, "child setup: %s", buf);
+            /* Reap the failed child synchronously so it doesn't
+             * surface later as a stale SIGCHLD. */
+            int st = 0;
+            waitpid(pid, &st, 0);
+            close(errp[0]);
+            return -1;
+        }
+    }
+    close(errp[0]);
+    return pid;
+}
+
+/* ------------------------------------------------------------------ */
+/* Termination                                                        */
+/* ------------------------------------------------------------------ */
+
+static void slot_send_term(proc_slot_t *s) {
+    if (s->pid <= 0) return;
+    /* setsid() in the child made pid the pgid leader, so a negative
+     * pid signals the whole group (R11). */
+    (void)kill(-s->pid, SIGTERM);
+    s->state = SLOT_TERMINATING;
+    s->terminate_deadline_ms = now_ms() + TERM_GRACE_MS;
+}
+
+static void slot_force_kill(proc_slot_t *s) {
+    if (s->pid <= 0) return;
+    (void)kill(-s->pid, SIGKILL);
+}
+
+/* ------------------------------------------------------------------ */
+/* Reconcile                                                          */
+/* ------------------------------------------------------------------ */
+
+static void note_exit(proc_slot_t *s, int wstatus) {
+    s->last_exit_ms = now_ms();
+    s->last_exit_status = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus)
+                       : (WIFSIGNALED(wstatus) ? -WTERMSIG(wstatus) : -1);
+    /* Backoff math: if it ran for > UPTIME_RESET_MS, reset count;
+     * otherwise grow it. */
+    uint64_t lifetime = (s->start_ms && s->last_exit_ms > s->start_ms)
+                      ? s->last_exit_ms - s->start_ms : 0;
+    if (lifetime > UPTIME_RESET_MS) s->restart_count = 0;
+    else                            s->restart_count++;
+
+    uint64_t backoff = BACKOFF_MIN_MS;
+    for (int i = 1; i < s->restart_count && backoff < BACKOFF_MAX_MS; i++)
+        backoff *= 2;
+    if (backoff > BACKOFF_MAX_MS) backoff = BACKOFF_MAX_MS;
+    s->backoff_until_ms = s->last_exit_ms + backoff;
+
+    s->pid = 0;
+    s->state = SLOT_BACKING_OFF;
+    s->start_ms = 0;
+    s->terminate_deadline_ms = 0;
+    s->generation++;
+}
+
+static void reap_zombies(void) {
+    for (;;) {
+        int st = 0;
+        pid_t pid = waitpid(-1, &st, WNOHANG);
+        if (pid <= 0) break;
+        pthread_mutex_lock(&g_procs_mu);
+        proc_slot_t *s = slot_find_by_pid(pid);
+        if (s) note_exit(s, st);
+        pthread_mutex_unlock(&g_procs_mu);
+        if (!s) {
+            fprintf(stderr, "picokube: reaped unknown pid %d status=%d\n",
+                    (int)pid, st);
+        }
+    }
+}
+
+static void load_desired(capsule_t *out, uint64_t *out_hash, uint32_t card_id) {
+    uint8_t buf[4096]; uint32_t got = 0;
+    if (picowal_get(g_state, PICOKUBE_PACK_CAPSULES, card_id,
+                    buf, sizeof buf, &got) != PICOWAL_API_OK) {
+        out->flags = 0; out->name[0] = '\0';
+        *out_hash = 0;
+        return;
+    }
+    if (capsule_decode(buf, got, out) != 0) {
+        out->flags = 0; out->name[0] = '\0';
+        *out_hash = 0;
+        return;
+    }
+    *out_hash = fnv1a64(buf, got);
+}
+
+static void reconcile(void) {
+    uint32_t ids[256];
+    uint32_t n = picowal_list(g_state, PICOKUBE_PACK_CAPSULES, ids, 256);
+
+    /* Track which slots are still desired, so we can GC the rest. */
+    bool slot_seen[MAX_PROCS] = {0};
+    uint64_t now = now_ms();
+
+    pthread_mutex_lock(&g_procs_mu);
+
+    for (uint32_t i = 0; i < n; i++) {
+        capsule_t c; uint64_t hash = 0;
+        load_desired(&c, &hash, ids[i]);
+        if (!c.name[0]) continue;   /* unreadable / invalid card */
+
+        proc_slot_t *s = slot_find_by_card(ids[i]);
+        bool desired = (c.flags & CAPSULE_FLAG_ENABLED) != 0;
+
+        if (!s) {
+            if (!desired) continue;
+            s = slot_alloc();
+            if (!s) {
+                fprintf(stderr, "picokube: out of proc slots\n"); continue;
+            }
+            memset(s, 0, sizeof *s);
+            s->state = SLOT_BACKING_OFF;
+            s->card_id = ids[i];
+            strncpy(s->name, c.name, sizeof s->name - 1);
+            s->card_hash = hash;
+            s->generation = 1;
+        }
+        slot_seen[s - g_procs] = true;
+
+        if (!desired) {
+            /* Card present but disabled. Kill if running. */
+            if (s->state == SLOT_RUNNING) slot_send_term(s);
+            continue;
+        }
+
+        if (s->state == SLOT_RUNNING) {
+            if (s->card_hash != hash) {
+                /* Config changed -> graceful restart (R10 generation). */
+                s->card_hash = hash;
+                s->generation++;
+                slot_send_term(s);
+            }
+            continue;
+        }
+        if (s->state == SLOT_TERMINATING) {
+            if (now >= s->terminate_deadline_ms) slot_force_kill(s);
+            continue;
+        }
+        if (s->state == SLOT_BACKING_OFF) {
+            if (now < s->backoff_until_ms) continue;
+            char err[256] = {0};
+            s->card_hash = hash;
+            pid_t pid = spawn_capsule(&c, err, sizeof err);
+            if (pid <= 0) {
+                fprintf(stderr, "picokube: spawn %s failed: %s\n",
+                        c.name, err[0] ? err : "unknown");
+                s->restart_count++;
+                uint64_t b = BACKOFF_MIN_MS;
+                for (int k = 1; k < s->restart_count && b < BACKOFF_MAX_MS; k++) b *= 2;
+                if (b > BACKOFF_MAX_MS) b = BACKOFF_MAX_MS;
+                s->backoff_until_ms = now + b;
+                continue;
+            }
+            s->pid = pid;
+            s->state = SLOT_RUNNING;
+            s->start_ms = now;
+            fprintf(stderr, "picokube: spawned %s pid=%d\n", c.name, (int)pid);
+        }
+    }
+
+    /* GC: slots whose cards are gone */
+    for (int i = 0; i < MAX_PROCS; i++) {
+        proc_slot_t *s = &g_procs[i];
+        if (s->state == SLOT_EMPTY) continue;
+        if (slot_seen[i]) continue;
+        if (s->state == SLOT_RUNNING) slot_send_term(s);
+        else if (s->state == SLOT_TERMINATING) {
+            if (now >= s->terminate_deadline_ms) slot_force_kill(s);
+        } else {
+            /* BACKING_OFF + card gone -> free slot. */
+            fprintf(stderr, "picokube: forgetting %s (card removed)\n", s->name);
+            memset(s, 0, sizeof *s);
+        }
+    }
+
+    pthread_mutex_unlock(&g_procs_mu);
+}
+
+/* ------------------------------------------------------------------ */
+/* Thread main                                                        */
+/* ------------------------------------------------------------------ */
+
+static void *sup_thread(void *arg) {
+    (void)arg;
+    struct pollfd pfds[2] = {
+        { .fd = g_signalfd, .events = POLLIN },
+        { .fd = g_stopfd[0], .events = POLLIN },
+    };
+    while (g_running) {
+        int r = poll(pfds, 2, RECONCILE_INTERVAL_MS);
+        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (pfds[1].revents & POLLIN) break;
+        if (pfds[0].revents & POLLIN) {
+            struct signalfd_siginfo si;
+            while (read(g_signalfd, &si, sizeof si) == (ssize_t)sizeof si) {
+                /* drain; we'll waitpid below */
+            }
+        }
+        reap_zombies();
+        reconcile();
+    }
+    /* Shutdown: terminate every live capsule. */
+    pthread_mutex_lock(&g_procs_mu);
+    for (int i = 0; i < MAX_PROCS; i++) {
+        if (g_procs[i].state == SLOT_RUNNING) slot_send_term(&g_procs[i]);
+    }
+    pthread_mutex_unlock(&g_procs_mu);
+    /* Give them up to TERM_GRACE_MS then SIGKILL + reap. */
+    uint64_t deadline = now_ms() + TERM_GRACE_MS;
+    while (now_ms() < deadline) {
+        reap_zombies();
+        pthread_mutex_lock(&g_procs_mu);
+        int alive = 0;
+        for (int i = 0; i < MAX_PROCS; i++)
+            if (g_procs[i].state == SLOT_TERMINATING || g_procs[i].state == SLOT_RUNNING) alive++;
+        pthread_mutex_unlock(&g_procs_mu);
+        if (!alive) break;
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 100000000 };
+        nanosleep(&ts, NULL);
+    }
+    pthread_mutex_lock(&g_procs_mu);
+    for (int i = 0; i < MAX_PROCS; i++) {
+        if (g_procs[i].pid > 0) slot_force_kill(&g_procs[i]);
+    }
+    pthread_mutex_unlock(&g_procs_mu);
+    reap_zombies();
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Public start/stop                                                  */
+/* ------------------------------------------------------------------ */
+
+int picokube_supervisor_pre_thread_init(void) {
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGCHLD);
+    if (pthread_sigmask(SIG_BLOCK, &mask, NULL) != 0) return -1;
+    return 0;
+}
+
+int picokube_supervisor_start(picowal_t *h) {
+    if (!h) return -1;
+    g_state = h;
+    memset(g_procs, 0, sizeof g_procs);
+
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGCHLD);
+    g_signalfd = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
+    if (g_signalfd < 0) return -1;
+
+    if (pipe2(g_stopfd, O_NONBLOCK | O_CLOEXEC) != 0) {
+        close(g_signalfd); g_signalfd = -1; return -1;
+    }
+
+    g_running = 1;
+    if (pthread_create(&g_thread, NULL, sup_thread, NULL) != 0) {
+        g_running = 0;
+        close(g_signalfd); g_signalfd = -1;
+        close(g_stopfd[0]); close(g_stopfd[1]);
+        g_stopfd[0] = g_stopfd[1] = -1;
+        return -1;
+    }
+    return 0;
+}
+
+void picokube_supervisor_stop(void) {
+    if (!g_running) return;
+    g_running = 0;
+    if (g_stopfd[1] >= 0) { char c = 0; (void)!write(g_stopfd[1], &c, 1); }
+    pthread_join(g_thread, NULL);
+    if (g_signalfd >= 0) { close(g_signalfd); g_signalfd = -1; }
+    if (g_stopfd[0] >= 0) { close(g_stopfd[0]); close(g_stopfd[1]);
+                            g_stopfd[0] = g_stopfd[1] = -1; }
+}
+
+int picokube_supervisor_running_count(void) {
+    int n = 0;
+    pthread_mutex_lock(&g_procs_mu);
+    for (int i = 0; i < MAX_PROCS; i++)
+        if (g_procs[i].state == SLOT_RUNNING) n++;
+    pthread_mutex_unlock(&g_procs_mu);
+    return n;
+}

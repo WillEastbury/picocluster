@@ -1,0 +1,11 @@
+bin/
+lib/
+*.o
+*.a
+*.d
+*.so
+state.db
+state.db.lkg
+state.db.bak
+.cache/
+compile_commands.json

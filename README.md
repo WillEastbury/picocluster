@@ -1,0 +1,212 @@
+# picocluster
+
+> A tiny, Kubernetes-shaped single-node cluster for Linux. No containers,
+> no YAML, no third-party runtime dependencies. Just processes, UIDs,
+> and a write-ahead log.
+
+picocluster runs HTTP/HTTPS workloads ("capsules") on one Linux host
+behind a TLS-terminating reverse proxy. Each capsule is an isolated
+Linux process running as its own numeric UID — not a container — with
+optional persistent storage backed by a single-file write-ahead log.
+
+The whole stack is built in plain C against the
+[picoweb / metalserver](https://github.com/WillEastbury/picoweb) tree.
+No OpenSSL. No mbedTLS. No libuv. No Docker. No runc. No containerd.
+No etcd. Everything links statically.
+
+---
+
+## Components
+
+| Binary        | Role                                                                    |
+|---------------|-------------------------------------------------------------------------|
+| `picowald`    | UDP write-ahead-log daemon (cards & packs), backed by one host file. Also ships as `libpicowal.a`. |
+| `picoproxy`   | SNI/Host-aware L4 forwarder on `:80` / `:443`, with optional TLS 1.3 offload using `libpwtls.a`. |
+| `picokube`    | Root supervisor + HTTP control plane on a Unix socket. Spawns capsules, watches their PIDs. |
+| `picoctl`     | Command-line client for the control plane (apply / get / delete / logs). |
+| `picocert`    | Pure-C Ed25519 X.509 generator. Produces `server.crt` + PKCS#8 v1 `server.key` + `internal.spki` for pinning. |
+| `libpicowal.a`| In-process picowal client/server for embedding.                        |
+| `libpwtls.a`  | metalserver's TLS 1.3 engine + crypto, built as a static library for `picoproxy`. |
+
+---
+
+## What a capsule is
+
+A **capsule** is one HTTP workload on the node. It is **not** a container.
+It is:
+
+- one dedicated Linux numeric UID, allocated from a reserved range
+  (`/etc/passwd` is never mutated),
+- one [picoweb](https://github.com/WillEastbury/picoweb) process running
+  as that UID,
+- a per-capsule `wwwroot/` directory,
+- an optional file-as-volume backed by `libpicowal.a`,
+- optional per-capsule TLS material under `/var/lib/picocluster/<name>/tls/`,
+- `setrlimit` / `PR_SET_NO_NEW_PRIVS` / `setresuid` / own process-group
+  hardening applied before `execve`.
+
+No namespaces, no cgroups, no overlay filesystems, no image registry.
+A capsule is exactly what `ps` shows: a process tree owned by a UID.
+
+---
+
+## Capsule definitions are cards (not YAML)
+
+picocluster stores capsule definitions as **cards in a deck inside
+picowald**. The cluster is self-hosting — it persists its own desired
+state in its own database.
+
+```
+deck:    capsules
+card:    <capsule-name>
+fields:  image, listen_port, picowal_volume, env, replicas, ...
+```
+
+`picoctl apply` writes cards into picowald. `picokube` watches the deck
+and reconciles processes to match. Card size matches the host filesystem
+sector size by default (typically 4 KiB on Linux ext4/xfs) so each
+record is a single sector write — atomic and crash-safe.
+
+---
+
+## TLS offload
+
+`picoproxy` can terminate TLS 1.3 at the edge using the in-tree
+`libpwtls.a` engine. **Zero third-party crypto.** All primitives —
+Ed25519, X25519, ChaCha20-Poly1305, AES-GCM, SHA-256 (with SHA-NI),
+SHA-512, HKDF — come from metalserver's `userspace/crypto`.
+
+```sh
+# Mint an Ed25519 server cert for alpha.local
+bin/picocert --host alpha.local --out /etc/picocluster/tls/alpha.local
+
+# Start the proxy with TLS offload on :443
+bin/picoproxy --tls-offload 443 --certs-dir /etc/picocluster/tls
+```
+
+### `--certs-dir` layout
+
+One subdirectory per SNI host:
+
+```
+/etc/picocluster/tls/
+├── alpha.local/
+│   ├── server.crt
+│   └── server.key
+└── beta.local/
+    ├── server.crt
+    └── server.key
+```
+
+### Connection flow
+
+1. Client TCP-connects to `picoproxy` on `:443`.
+2. picoproxy peeks the ClientHello and extracts SNI.
+3. SNI host is looked up in the routing table (cards in `picowald`).
+4. Cert + Ed25519 key are loaded for the SNI host.
+5. A pooled TLS engine drives the handshake to `PW_TLS_ST_APP`.
+6. Plaintext is shuttled bidirectionally between the engine and the
+   upstream capsule's listening socket.
+
+Verified end-to-end against `openssl s_client` in
+[`tests/e2e_offload.sh`](tests/e2e_offload.sh).
+
+---
+
+## Build
+
+Linux only. Uses `epoll`, `SO_REUSEPORT`, `splice`, `setresuid`,
+`PR_SET_NO_NEW_PRIVS`, `closefrom`. Tested on glibc and musl, kernel
+≥ 5.10. Builds against a checkout of
+[picoweb / metalserver](https://github.com/WillEastbury/picoweb) in a
+sibling directory (`../metalserver`).
+
+```sh
+git clone https://github.com/WillEastbury/picoweb.git ../metalserver
+git clone https://github.com/WillEastbury/picocluster.git
+cd picocluster
+make             # builds bin/{picowald,picoproxy,picokube,picoctl,picocert}
+                 # and lib/{libpicowal.a,libpwtls.a}
+make test        # runs all six e2e suites
+sudo make install PREFIX=/usr/local
+```
+
+The top-level `Makefile` recurses into each component, builds
+`lib/libpwtls.a` from the metalserver TLS + crypto sources, and then
+builds the `picoweb` capsule binary from `../metalserver` with the
+`api_picowal` hook enabled.
+
+---
+
+## Quick start
+
+```sh
+# 1. Bring up the WAL and the supervisor
+sudo bin/picowald  --state /var/lib/picocluster/state.db &
+sudo bin/picokube  --picowald 127.0.0.1:7777 &
+
+# 2. Mint a cert and start the public proxy
+sudo bin/picocert  --host www.example.com --out /etc/picocluster/tls/www.example.com
+sudo bin/picoproxy --tls-offload 443 --certs-dir /etc/picocluster/tls &
+
+# 3. Define a capsule
+bin/picoctl apply --name hello --listen 9001 --wwwroot /srv/hello/www
+
+# 4. Visit https://www.example.com
+```
+
+---
+
+## Testing
+
+All six end-to-end suites run on a clean Linux host with no
+external dependencies (other than `nc` and `openssl` as **test
+clients**, never as runtime deps):
+
+```sh
+make test
+```
+
+| Test               | What it covers                                                   |
+|--------------------|------------------------------------------------------------------|
+| `e2e_artifact`     | Cards & packs round-trip through picowald.                       |
+| `e2e_full`         | Full cluster bring-up, capsule lifecycle, HTTP traffic.          |
+| `e2e_offload`      | Real TLS 1.3 handshake (`openssl s_client`) through `picoproxy`. |
+| `e2e_picoctl`      | CLI ↔ control-plane round-trip.                                 |
+| `e2e_proxy`        | SNI routing without TLS offload (pass-through).                  |
+| `e2e_supervisor`   | picokube spawns / restarts / reaps capsules.                     |
+
+---
+
+## Design principles
+
+1. **No containers.** A capsule is a UID and a process.
+2. **No YAML.** Desired state is cards in picowald.
+3. **No third-party runtime deps.** No OpenSSL, no libuv, no etcd.
+4. **No image registry.** Capsules are binaries on the host filesystem.
+5. **Self-hosting.** picocluster's own config lives in picowald.
+6. **Crash-safe by default.** Card size = FS sector size = atomic write.
+7. **One static binary per role.** Easy to read, easy to ship.
+8. **Linux only.** It uses the good Linux syscalls without apology.
+
+---
+
+## Status
+
+Working end-to-end. All six e2e suites pass. TLS 1.3 offload uses
+metalserver's pure-C engine with Ed25519 server certs. See
+[`docs/`](docs/) for deeper write-ups.
+
+---
+
+## License
+
+MIT.
+
+---
+
+## Related
+
+- [picoweb / metalserver](https://github.com/WillEastbury/picoweb) —
+  the HTTP server, TLS engine, and crypto primitives picocluster
+  builds on.

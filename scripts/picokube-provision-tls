@@ -1,0 +1,12 @@
+#!/bin/sh
+# picokube-provision-tls — generate a self-signed Ed25519 cert pair
+# for a capsule. Thin wrapper around the picocert binary so callers
+# can keep using the historical path.
+#
+# Zero third-party deps: picocert is pure C, statically linked against
+# metalserver's Ed25519 + SHA-512 reference impls. No OpenSSL anywhere.
+#
+# usage: picokube-provision-tls <capsule-name> <hostname> <out_dir>
+set -eu
+HERE="$(cd "$(dirname "$0")" && pwd)"
+exec "$HERE/../bin/picocert" "$@"

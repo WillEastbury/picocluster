@@ -1,0 +1,63 @@
+# picocluster top-level Makefile
+#
+# Builds:
+#   bin/picowald         (Linux picowal daemon)
+#   bin/picoproxy        (SNI/Host + TLS offload proxy)
+#   bin/picokube         (supervisor + control plane)
+#   bin/picoctl          (CLI)
+#   lib/libpicowal.a     (in-process picowal for picokube + picoweb api hook)
+#
+# Convention: each component has its own Makefile that honours
+# the standard CC/CFLAGS/LDFLAGS/PREFIX/DESTDIR knobs.
+
+PREFIX     ?= /usr/local
+DESTDIR    ?=
+
+BIN_DIR    := $(CURDIR)/bin
+LIB_DIR    := $(CURDIR)/lib
+
+COMPONENTS := picowald picoproxy picokube picoctl picocert pwtls
+
+.PHONY: all clean test install $(COMPONENTS) dirs lib
+
+all: dirs lib $(COMPONENTS)
+
+dirs:
+	@mkdir -p $(BIN_DIR) $(LIB_DIR)
+
+# libpicowal.a is built by picowald's Makefile (same sources, -DPICOWAL_LIB).
+# libpwtls.a is built by pwtls (metalserver TLS + crypto sources).
+lib: dirs
+	$(MAKE) -C picowald lib LIB_DIR=$(LIB_DIR)
+	$(MAKE) -C pwtls   LIB_DIR=$(LIB_DIR)
+
+picowald: dirs
+	$(MAKE) -C picowald BIN_DIR=$(BIN_DIR)
+
+picoproxy: dirs lib
+	$(MAKE) -C picoproxy BIN_DIR=$(BIN_DIR) LIB_DIR=$(LIB_DIR)
+
+picokube: dirs lib
+	$(MAKE) -C picokube BIN_DIR=$(BIN_DIR) LIB_DIR=$(LIB_DIR)
+
+picoctl: dirs
+	$(MAKE) -C picoctl BIN_DIR=$(BIN_DIR)
+
+picocert: dirs
+	$(MAKE) -C picocert BIN_DIR=$(BIN_DIR)
+
+test:
+	@for c in $(COMPONENTS); do $(MAKE) -C $$c test || exit 1; done
+
+clean:
+	@for c in $(COMPONENTS); do $(MAKE) -C $$c clean; done
+	rm -rf $(BIN_DIR) $(LIB_DIR)
+
+install: all
+	install -d $(DESTDIR)$(PREFIX)/bin
+	install -d $(DESTDIR)$(PREFIX)/lib
+	install -m 0755 $(BIN_DIR)/picowald  $(DESTDIR)$(PREFIX)/bin/picowald
+	install -m 0755 $(BIN_DIR)/picoproxy $(DESTDIR)$(PREFIX)/bin/picoproxy
+	install -m 0755 $(BIN_DIR)/picokube  $(DESTDIR)$(PREFIX)/bin/picokube
+	install -m 0755 $(BIN_DIR)/picoctl   $(DESTDIR)$(PREFIX)/bin/picoctl
+	install -m 0644 $(LIB_DIR)/libpicowal.a $(DESTDIR)$(PREFIX)/lib/libpicowal.a

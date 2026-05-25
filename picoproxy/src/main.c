@@ -1,0 +1,525 @@
+/*
+ * picoproxy passthrough — SNI / HTTP-Host TCP forwarder.
+ *
+ * Listens on one or more TCP ports. For each accepted connection,
+ * peeks the first up-to-PEEK_MAX bytes within PEEK_TIMEOUT_MS,
+ * extracts a hostname (TLS SNI for ports flagged --tls, HTTP Host:
+ * header otherwise), looks up the destination capsule in the
+ * picowald-backed routing table, then splice()s bytes both ways.
+ *
+ * Routing table is built by reading capsule cards from state.db
+ * via libpicowal.a (same pack/format picokube writes). Refreshed
+ * every REFRESH_MS, or on SIGHUP. Per-connection lookups take a
+ * snapshot pointer via an rwlock; the refresher swaps pointers
+ * under the write lock and frees the old table after a grace.
+ *
+ * Each listener is one accept thread. Each connection is handled
+ * by a short-lived worker thread (POSIX detach). Splice loop uses
+ * a pipe pair per direction for zero-copy.
+ *
+ * For v1: HTTP host:port routing assumes lowercase ASCII hosts,
+ * and a single host: line in the first 16 KiB of the request.
+ */
+
+#include "picowald.h"
+#include "capsule.h"
+#include "picokube.h"
+#include "tls_offload.h"
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <getopt.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+#define PEEK_MAX        16384
+#define PEEK_TIMEOUT_MS 5000
+#define SPLICE_CHUNK    65536
+#define REFRESH_MS      2000
+#define MAX_ROUTES      256
+#define MAX_LISTENERS   8
+
+typedef struct {
+    char     host[128];
+    char     upstream_host[128]; /* "" = 127.0.0.1 */
+    uint16_t upstream_port;
+    uint8_t  proto;              /* 0=http 1=https-passthrough 2=https-offload */
+} route_t;
+
+typedef struct {
+    route_t  routes[MAX_ROUTES];
+    size_t   count;
+    int      refcnt;
+} route_table_t;
+
+typedef struct {
+    uint16_t port;
+    int      tls;     /* 1 = parse SNI passthrough; 0 = HTTP Host;
+                         2 = parse SNI + terminate TLS (offload) */
+} listener_t;
+
+static picowal_t        *g_wal;
+static const char       *g_data_path;
+static listener_t        g_listeners[MAX_LISTENERS];
+static int               g_nlisteners;
+static pthread_rwlock_t  g_table_lock = PTHREAD_RWLOCK_INITIALIZER;
+static route_table_t    *g_active_table;
+static volatile sig_atomic_t g_stop;
+static volatile sig_atomic_t g_reload;
+
+static void on_signal(int s) {
+    if (s == SIGHUP) g_reload = 1;
+    else g_stop = 1;
+}
+
+static void logmsg(const char *fmt, ...) {
+    char buf[512];
+    va_list ap; va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if (n >= (int)sizeof buf) n = sizeof buf - 1;
+    fprintf(stderr, "[picoproxy] %.*s\n", n, buf);
+}
+
+/* ---------- routing table build from picowald cards ---------- */
+
+static route_table_t *table_build(void) {
+    /* Reopen picowal so we see any new cards written by picokube since
+     * our last open. (kv_file builds the in-memory index at open and
+     * does not invalidate it on external writes.) */
+    if (g_wal) picowal_close(g_wal);
+    g_wal = picowal_open(g_data_path);
+    if (!g_wal) { logmsg("reopen %s: %s", g_data_path, strerror(errno)); return NULL; }
+
+    route_table_t *t = calloc(1, sizeof *t);
+    if (!t) return NULL;
+
+    /* List cards in the capsules pack. */
+    uint32_t ids[512];
+    int n = picowal_list(g_wal, PICOKUBE_PACK_CAPSULES, ids, 512);
+    if (n < 0) n = 0;
+
+    for (int i = 0; i < n && t->count < MAX_ROUTES; i++) {
+        uint8_t buf[2048];
+        uint32_t len = 0;
+        if (picowal_get(g_wal, PICOKUBE_PACK_CAPSULES, ids[i], buf, sizeof buf, &len) != 0) continue;
+        capsule_t c;
+        if (capsule_decode(buf, (size_t)len, &c) != 0) continue;
+        if (!(c.flags & CAPSULE_FLAG_ENABLED)) continue;
+
+        for (size_t L = 0; L < c.num_listeners && t->count < MAX_ROUTES; L++) {
+            capsule_listener_t *ln = &c.listeners[L];
+            if (ln->host[0] == 0) continue;       /* needs explicit hostname */
+            route_t *r = &t->routes[t->count++];
+            /* lowercase the host for case-insensitive match */
+            size_t hl = strnlen(ln->host, sizeof r->host - 1);
+            for (size_t k = 0; k < hl; k++) r->host[k] = (char)tolower((unsigned char)ln->host[k]);
+            r->host[hl] = 0;
+            r->upstream_host[0] = 0;              /* always 127.0.0.1 for capsules */
+            r->upstream_port = ln->port;
+            r->proto = ln->proto;
+        }
+    }
+    t->refcnt = 1;
+    return t;
+}
+
+static route_table_t *table_acquire(void) {
+    pthread_rwlock_rdlock(&g_table_lock);
+    route_table_t *t = g_active_table;
+    if (t) __atomic_add_fetch(&t->refcnt, 1, __ATOMIC_ACQ_REL);
+    pthread_rwlock_unlock(&g_table_lock);
+    return t;
+}
+static void table_release(route_table_t *t) {
+    if (!t) return;
+    if (__atomic_sub_fetch(&t->refcnt, 1, __ATOMIC_ACQ_REL) == 0) free(t);
+}
+static void table_swap(route_table_t *fresh) {
+    pthread_rwlock_wrlock(&g_table_lock);
+    route_table_t *old = g_active_table;
+    g_active_table = fresh;
+    pthread_rwlock_unlock(&g_table_lock);
+    table_release(old);
+}
+
+static const route_t *route_lookup(const route_table_t *t,
+                                   const char *host, uint16_t port, int tls)
+{
+    if (!t || !host) return NULL;
+    char lo[128];
+    size_t hl = strnlen(host, sizeof lo - 1);
+    for (size_t i = 0; i < hl; i++) lo[i] = (char)tolower((unsigned char)host[i]);
+    lo[hl] = 0;
+
+    /* tls==2 is offload: the routing table entry is the capsule's
+     * *internal* listener (http upstream, the capsule serves plaintext
+     * on 127.0.0.1:<port>). Operators mark that listener with
+     * proto=https-offload so picoproxy terminates TLS and forwards
+     * plaintext. proto==0 (http) is also acceptable for offload — we
+     * accept either to keep config simple. */
+    uint8_t want_proto = (tls == 1) ? 1 : 0;
+    int accept_offload = (tls == 2);
+    for (size_t i = 0; i < t->count; i++) {
+        const route_t *r = &t->routes[i];
+        if (accept_offload) {
+            if (r->proto != 2 && r->proto != 0) continue;
+        } else if (r->proto != want_proto) continue;
+        (void)port;
+        if (strcmp(r->host, lo) == 0) return r;
+    }
+    return NULL;
+}
+
+/* ---------- protocol peek ---------- */
+
+/* Parse "Host: hostname[:port]" from the first PEEK_MAX HTTP bytes.
+ * Returns 0 on success, -1 on incomplete, -2 on malformed. */
+static int parse_http_host(const uint8_t *buf, size_t n, char *out, size_t outsz) {
+    /* Need at least one request line and \r\n\r\n. */
+    const uint8_t *end = memmem(buf, n, "\r\n\r\n", 4);
+    if (!end) return -1;
+    /* Scan for "\r\nHost:". */
+    const uint8_t *p = buf;
+    while (p < end) {
+        const uint8_t *nl = memchr(p, '\n', (size_t)(end - p));
+        if (!nl) break;
+        const uint8_t *line = p;
+        p = nl + 1;
+        size_t llen = (size_t)(nl - line);
+        if (llen && line[llen - 1] == '\r') llen--;
+        if (llen < 5) continue;
+        if (strncasecmp((const char *)line, "Host:", 5) != 0) continue;
+        const uint8_t *v = line + 5;
+        size_t vlen = llen - 5;
+        while (vlen && (*v == ' ' || *v == '\t')) { v++; vlen--; }
+        /* strip :port */
+        const uint8_t *colon = memchr(v, ':', vlen);
+        size_t hl = colon ? (size_t)(colon - v) : vlen;
+        if (hl == 0 || hl >= outsz) return -2;
+        memcpy(out, v, hl);
+        out[hl] = 0;
+        return 0;
+    }
+    return -2;
+}
+
+/* Minimal TLS ClientHello SNI extractor.
+ * Returns 0 ok, -1 incomplete, -2 malformed/no SNI. */
+static int parse_tls_sni(const uint8_t *buf, size_t n, char *out, size_t outsz) {
+    if (n < 5) return -1;
+    if (buf[0] != 0x16) return -2;              /* TLS handshake */
+    size_t reclen = ((size_t)buf[3] << 8) | buf[4];
+    if (n < 5 + reclen) return -1;
+    const uint8_t *p = buf + 5, *e = buf + 5 + reclen;
+    if (p + 4 > e) return -2;
+    if (p[0] != 0x01) return -2;                /* ClientHello */
+    size_t hslen = ((size_t)p[1] << 16) | ((size_t)p[2] << 8) | p[3];
+    p += 4;
+    if (p + hslen > e) return -2;
+    e = p + hslen;
+    if (p + 2 + 32 > e) return -2;
+    p += 2 + 32;                                /* version + random */
+    if (p + 1 > e) return -2;
+    size_t sidlen = *p++;
+    if (p + sidlen > e) return -2;
+    p += sidlen;
+    if (p + 2 > e) return -2;
+    size_t cslen = ((size_t)p[0] << 8) | p[1]; p += 2;
+    if (p + cslen > e) return -2;
+    p += cslen;
+    if (p + 1 > e) return -2;
+    size_t cmlen = *p++;
+    if (p + cmlen > e) return -2;
+    p += cmlen;
+    if (p + 2 > e) return -2;
+    size_t extlen = ((size_t)p[0] << 8) | p[1]; p += 2;
+    if (p + extlen > e) return -2;
+    const uint8_t *ee = p + extlen;
+    while (p + 4 <= ee) {
+        uint16_t etype = ((uint16_t)p[0] << 8) | p[1];
+        uint16_t elen  = ((uint16_t)p[2] << 8) | p[3];
+        p += 4;
+        if (p + elen > ee) return -2;
+        if (etype == 0x0000) {                  /* server_name */
+            if (elen < 5) return -2;
+            const uint8_t *sp = p;
+            sp += 2;                            /* list len */
+            if (sp[0] != 0) return -2;          /* name type host_name */
+            uint16_t nlen = ((uint16_t)sp[1] << 8) | sp[2];
+            sp += 3;
+            if (sp + nlen > p + elen) return -2;
+            if (nlen == 0 || nlen >= outsz) return -2;
+            memcpy(out, sp, nlen);
+            out[nlen] = 0;
+            return 0;
+        }
+        p += elen;
+    }
+    return -2;
+}
+
+/* Peek up to PEEK_MAX with a poll timeout. Returns bytes peeked. */
+static ssize_t peek_with_timeout(int fd, uint8_t *buf, size_t cap, int (*ready)(const uint8_t *, size_t, char *, size_t), char *host, size_t hostsz) {
+    size_t got = 0;
+    struct timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
+        struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+        long elapsed = (now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000;
+        int remaining = PEEK_TIMEOUT_MS - (int)elapsed;
+        if (remaining <= 0) return -1;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int pr = poll(&pfd, 1, remaining);
+        if (pr <= 0) return -1;
+        ssize_t r = recv(fd, buf, cap, MSG_PEEK);
+        if (r <= 0) return -1;
+        got = (size_t)r;
+        int s = ready(buf, got, host, hostsz);
+        if (s == 0) return (ssize_t)got;
+        if (s == -2) return -1;
+        if (got == cap) return -1;              /* full buffer, still incomplete */
+        /* loop and re-peek; recv will block briefly until more bytes arrive */
+        usleep(2000);
+    }
+}
+
+/* ---------- splice loop ---------- */
+
+static int splice_one(int from, int to, int pipe_w, int pipe_r) {
+    ssize_t n = splice(from, NULL, pipe_w, NULL, SPLICE_CHUNK, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+    if (n == 0) return 0;
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 1;
+        return -1;
+    }
+    while (n > 0) {
+        ssize_t w = splice(pipe_r, NULL, to, NULL, (size_t)n, SPLICE_F_MOVE);
+        if (w <= 0) return -1;
+        n -= w;
+    }
+    return 1;
+}
+
+static void shuttle(int c, int u) {
+    int pcu[2], puc[2];
+    if (pipe2(pcu, O_NONBLOCK) < 0) return;
+    if (pipe2(puc, O_NONBLOCK) < 0) { close(pcu[0]); close(pcu[1]); return; }
+    int closed_c = 0, closed_u = 0;
+    while (!closed_c || !closed_u) {
+        struct pollfd pfd[2] = {
+            { .fd = closed_c ? -1 : c, .events = POLLIN },
+            { .fd = closed_u ? -1 : u, .events = POLLIN },
+        };
+        int pr = poll(pfd, 2, 60000);
+        if (pr <= 0) break;
+        if (pfd[0].revents & (POLLIN | POLLHUP)) {
+            int s = splice_one(c, u, pcu[1], pcu[0]);
+            if (s <= 0) { shutdown(u, SHUT_WR); closed_c = 1; }
+        }
+        if (pfd[1].revents & (POLLIN | POLLHUP)) {
+            int s = splice_one(u, c, puc[1], puc[0]);
+            if (s <= 0) { shutdown(c, SHUT_WR); closed_u = 1; }
+        }
+    }
+    close(pcu[0]); close(pcu[1]); close(puc[0]); close(puc[1]);
+}
+
+static int connect_upstream(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    int yes = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof yes);
+    struct sockaddr_in sa = {0};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(port);
+    sa.sin_addr.s_addr = htonl(0x7F000001);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) { close(fd); return -1; }
+    return fd;
+}
+
+/* ---------- per-connection worker ---------- */
+
+typedef struct { int fd; uint16_t port; int tls; } work_t;
+
+static void *conn_worker(void *arg) {
+    work_t w = *(work_t *)arg;
+    free(arg);
+
+    char host[256] = {0};
+    uint8_t buf[PEEK_MAX];
+    int parse_tls = (w.tls != 0);   /* offload(2) also needs SNI peek */
+    ssize_t got = peek_with_timeout(w.fd, buf, sizeof buf,
+        (int (*)(const uint8_t *, size_t, char *, size_t))(parse_tls ? parse_tls_sni : parse_http_host),
+        host, sizeof host);
+    if (got < 0 || host[0] == 0) { close(w.fd); return NULL; }
+
+    route_table_t *t = table_acquire();
+    const route_t *r = route_lookup(t, host, w.port, w.tls);
+    if (!r) {
+        logmsg("no route host=%s port=%u tls=%d", host, w.port, w.tls);
+        table_release(t);
+        close(w.fd);
+        return NULL;
+    }
+    uint16_t up = r->upstream_port;
+    table_release(t);
+
+    int u = connect_upstream(up);
+    if (u < 0) { logmsg("upstream connect failed host=%s -> 127.0.0.1:%u", host, up); close(w.fd); return NULL; }
+
+    int yes = 1;
+    setsockopt(w.fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof yes);
+
+    if (w.tls == 2) {
+        logmsg("offload host=%s -> 127.0.0.1:%u", host, up);
+        tls_offload_handle(w.fd, u, host);
+    } else {
+        logmsg("route host=%s -> 127.0.0.1:%u", host, up);
+        shuttle(w.fd, u);
+    }
+    close(w.fd); close(u);
+    return NULL;
+}
+
+/* ---------- accept thread per listener ---------- */
+
+static void *accept_thread(void *arg) {
+    listener_t *L = (listener_t *)arg;
+    int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (s < 0) { logmsg("socket: %s", strerror(errno)); return NULL; }
+    int yes = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+    setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &yes, sizeof yes);
+    struct sockaddr_in sa = {0};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(L->port);
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(s, (struct sockaddr *)&sa, sizeof sa) < 0) { logmsg("bind :%u: %s", L->port, strerror(errno)); close(s); return NULL; }
+    if (listen(s, 128) < 0) { logmsg("listen :%u: %s", L->port, strerror(errno)); close(s); return NULL; }
+    logmsg("listening :%u tls=%d", L->port, L->tls);
+
+    while (!g_stop) {
+        struct pollfd pfd = { .fd = s, .events = POLLIN };
+        if (poll(&pfd, 1, 500) <= 0) continue;
+        int c = accept4(s, NULL, NULL, SOCK_CLOEXEC);
+        if (c < 0) continue;
+        work_t *w = calloc(1, sizeof *w);
+        if (!w) { close(c); continue; }
+        w->fd = c; w->port = L->port; w->tls = L->tls;
+        pthread_t th;
+        if (pthread_create(&th, NULL, conn_worker, w) != 0) { free(w); close(c); continue; }
+        pthread_detach(th);
+    }
+    close(s);
+    return NULL;
+}
+
+/* ---------- refresher ---------- */
+
+static void *refresh_thread(void *arg) { (void)arg;
+    while (!g_stop) {
+        for (int i = 0; i < REFRESH_MS / 100 && !g_stop && !g_reload; i++) usleep(100 * 1000);
+        g_reload = 0;
+        route_table_t *fresh = table_build();
+        if (fresh) { logmsg("routes refreshed: %zu", fresh->count); table_swap(fresh); }
+    }
+    return NULL;
+}
+
+/* ---------- main ---------- */
+
+static void usage(void) {
+    fprintf(stderr,
+        "usage: picoproxy --data <state.db> [--http PORT] [--tls PORT]\n"
+        "                 [--tls-offload PORT --certs-dir DIR]...\n"
+        "  --data            path to picowald state.db (read-only)\n"
+        "  --http PORT       listen for plaintext HTTP, route by Host:\n"
+        "  --tls PORT        listen for TLS, route by SNI (passthrough)\n"
+        "  --tls-offload PORT  terminate TLS using metalserver engine\n"
+        "                    and forward plaintext to capsule upstream\n"
+        "  --certs-dir DIR   load <DIR>/<host>/server.{crt,key}\n"
+        "                    (use bin/picocert to mint)\n");
+}
+
+int main(int argc, char **argv) {
+    const char *data = "/var/lib/picocluster/state.db";
+    const char *certs_dir = NULL;
+    int want_offload = 0;
+    static struct option opts[] = {
+        { "data",        required_argument, 0, 'd' },
+        { "http",        required_argument, 0, 'H' },
+        { "tls",         required_argument, 0, 'T' },
+        { "tls-offload", required_argument, 0, 'O' },
+        { "certs-dir",   required_argument, 0, 'C' },
+        { "help",        no_argument,       0, 'h' },
+        { 0,0,0,0 }
+    };
+    int c;
+    while ((c = getopt_long(argc, argv, "d:H:T:O:C:h", opts, NULL)) != -1) {
+        switch (c) {
+            case 'd': data = optarg; break;
+            case 'H': if (g_nlisteners < MAX_LISTENERS) g_listeners[g_nlisteners++] = (listener_t){ (uint16_t)atoi(optarg), 0 }; break;
+            case 'T': if (g_nlisteners < MAX_LISTENERS) g_listeners[g_nlisteners++] = (listener_t){ (uint16_t)atoi(optarg), 1 }; break;
+            case 'O': if (g_nlisteners < MAX_LISTENERS) { g_listeners[g_nlisteners++] = (listener_t){ (uint16_t)atoi(optarg), 2 }; want_offload = 1; } break;
+            case 'C': certs_dir = optarg; break;
+            case 'h': default: usage(); return c == 'h' ? 0 : 2;
+        }
+    }
+    if (g_nlisteners == 0) { usage(); return 2; }
+    if (want_offload) {
+        if (!certs_dir) {
+            fprintf(stderr, "picoproxy: --tls-offload requires --certs-dir\n");
+            return 2;
+        }
+        if (tls_offload_init(certs_dir) != 0) {
+            fprintf(stderr, "picoproxy: tls_offload_init failed\n");
+            return 1;
+        }
+    }
+
+    signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa = {0}; sa.sa_handler = on_signal;
+    sigaction(SIGINT, &sa, NULL); sigaction(SIGTERM, &sa, NULL); sigaction(SIGHUP, &sa, NULL);
+
+    g_data_path = data;
+    g_wal = picowal_open(data);
+    if (!g_wal) { logmsg("open %s: %s", data, strerror(errno)); return 1; }
+
+    g_active_table = table_build();
+    if (!g_active_table) { logmsg("table_build failed"); return 1; }
+    logmsg("initial routes: %zu", g_active_table->count);
+
+    pthread_t ths[MAX_LISTENERS + 1];
+    int nth = 0;
+    for (int i = 0; i < g_nlisteners; i++) {
+        if (pthread_create(&ths[nth++], NULL, accept_thread, &g_listeners[i]) != 0) {
+            logmsg("pthread_create accept"); return 1;
+        }
+    }
+    if (pthread_create(&ths[nth++], NULL, refresh_thread, NULL) != 0) {
+        logmsg("pthread_create refresh"); return 1;
+    }
+
+    while (!g_stop) pause();
+    logmsg("shutdown");
+    for (int i = 0; i < nth; i++) pthread_join(ths[i], NULL);
+    table_release(g_active_table);
+    picowal_close(g_wal);
+    return 0;
+}
