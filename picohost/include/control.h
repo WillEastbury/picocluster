@@ -1,5 +1,5 @@
 /*
- * control.h — picokube Unix-socket control plane.
+ * control.h — picohost Unix-socket control plane.
  *
  * Very small HTTP/1.0-like surface (no chunked, no keep-alive) over
  * AF_UNIX so picoctl and other local callers can drive the cluster
@@ -18,8 +18,8 @@
  * NOT JSON — keeps the daemon parser tiny and matches what picoctl
  * already serialises with the same encoder.
  */
-#ifndef PICOKUBE_CONTROL_H
-#define PICOKUBE_CONTROL_H
+#ifndef PICOHOST_CONTROL_H
+#define PICOHOST_CONTROL_H
 
 #include <stdint.h>
 
@@ -28,7 +28,7 @@ struct picowal;
 /* Start the control plane on the given Unix socket path. The socket
  * is recreated (existing file unlinked) and chmod'd to 0660. Returns
  * 0 on success, -1 on bind/listen failure. */
-int  picokube_control_start(struct picowal *h, const char *sock_path);
-void picokube_control_stop(void);
+int  picohost_control_start(struct picowal *h, const char *sock_path);
+void picohost_control_stop(void);
 
 #endif

@@ -1,6 +1,6 @@
-# picoctl — CLI for picokube control plane
+# picoctl — CLI for picohost control plane
 #
-# Re-uses picokube's capsule.c for encode/decode so the wire format
+# Re-uses picohost's capsule.c for encode/decode so the wire format
 # is defined in exactly one place.
 
 CC      ?= cc
@@ -12,14 +12,14 @@ LDLIBS  ?=
 BIN_DIR ?= $(CURDIR)/../bin
 OBJ_DIR := obj
 
-SRC := src/main.c ../picokube/src/capsule.c
+SRC := src/main.c ../picohost/src/capsule.c
 OBJ := \
 	$(OBJ_DIR)/src/main.o \
-	$(OBJ_DIR)/picokube/capsule.o
+	$(OBJ_DIR)/picohost/capsule.o
 
 BIN := $(BIN_DIR)/picoctl
 
-INCLUDES := -I../picokube/include
+INCLUDES := -I../picohost/include
 
 .PHONY: all clean test
 all: $(BIN)
@@ -31,7 +31,7 @@ $(OBJ_DIR)/src/main.o: src/main.c | $(OBJ_DIR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
 
-$(OBJ_DIR)/picokube/capsule.o: ../picokube/src/capsule.c | $(OBJ_DIR)
+$(OBJ_DIR)/picohost/capsule.o: ../picohost/src/capsule.c | $(OBJ_DIR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
 

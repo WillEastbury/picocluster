@@ -1,7 +1,7 @@
 /*
- * test_picokube_control.c — round-trip a capsule via the control API.
+ * test_picohost_control.c — round-trip a capsule via the control API.
  *
- * Connects to a running picokube on a Unix socket, encodes a capsule
+ * Connects to a running picohost on a Unix socket, encodes a capsule
  * card, PUTs it, GETs it, lists, deletes, and verifies a 404 after
  * delete.
  */

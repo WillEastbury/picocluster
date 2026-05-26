@@ -1,7 +1,7 @@
 #!/bin/bash
 # e2e_offload — end-to-end TLS 1.3 offload test.
 # Mint Ed25519 cert with picocert, deploy a plaintext capsule under
-# picokube, point picoproxy --tls-offload at it, and verify a real
+# picohost, point picoproxy --tls-offload at it, and verify a real
 # openssl s_client handshake reaches the upstream plaintext server.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -45,8 +45,8 @@ EOF
 chmod +x "$TMP/cap_gamma.sh"
 mkdir -p "$TMP/pkroot"
 
-# --- start picokube ---
-"$BIN/picokube" --data "$DB" --sock "$SOCK" >"$PKLOG" 2>&1 &
+# --- start picohost ---
+"$BIN/picohost" --data "$DB" --sock "$SOCK" >"$PKLOG" 2>&1 &
 PK_PID=$!
 sleep 1
 
@@ -96,5 +96,5 @@ fi
 echo "=== FAIL ==="
 echo "--- s_client stderr ---"; tail -20 "$TMP/sclient.err"
 echo "--- picoproxy log ---";   tail -30 "$LOG"
-echo "--- picokube log ---";    tail -20 "$PKLOG"
+echo "--- picohost log ---";    tail -20 "$PKLOG"
 exit 1

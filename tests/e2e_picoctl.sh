@@ -1,9 +1,9 @@
 #!/bin/bash
 set -e
 cd /mnt/c/source/picocluster
-pkill -9 -f picokube 2>/dev/null || true
+pkill -9 -f picohost 2>/dev/null || true
 rm -f /tmp/pk.db /tmp/pk.sock
-nohup ./bin/picokube --data /tmp/pk.db --sock /tmp/pk.sock >/tmp/picokube.log 2>&1 &
+nohup ./bin/picohost --data /tmp/pk.db --sock /tmp/pk.sock >/tmp/picohost.log 2>&1 &
 disown
 sleep 1
 
@@ -43,12 +43,12 @@ echo '=== get missing ==='
 ./bin/picoctl --sock /tmp/pk.sock capsules get beta && echo BAD || echo "expected fail: exit=$?"
 
 echo '=== restart, persistence check ==='
-pkill -9 -f picokube
+pkill -9 -f picohost
 sleep 1
-nohup ./bin/picokube --data /tmp/pk.db --sock /tmp/pk.sock >>/tmp/picokube.log 2>&1 &
+nohup ./bin/picohost --data /tmp/pk.db --sock /tmp/pk.sock >>/tmp/picohost.log 2>&1 &
 disown
 sleep 1
 ./bin/picoctl --sock /tmp/pk.sock capsules get alpha
 
-pkill -9 -f picokube
+pkill -9 -f picohost
 echo '=== ALL OK ==='

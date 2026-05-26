@@ -22,7 +22,7 @@ No etcd. Everything links statically.
 |---------------|-------------------------------------------------------------------------|
 | `picowald`    | UDP write-ahead-log daemon (cards & packs), backed by one host file. Also ships as `libpicowal.a`. |
 | `picoproxy`   | SNI/Host-aware HTTP/TLS forwarder, generic TCP/UDP edge proxy, and loopback-only control bridge, with optional TLS 1.3 offload using `libpwtls.a`. |
-| `picokube`    | Root supervisor + HTTP control plane on a Unix socket. Spawns capsules, watches their PIDs. |
+| `picohost`    | Root supervisor + HTTP control plane on a Unix socket. Spawns capsules, watches their PIDs. |
 | `picoctl`     | Command-line client for the control plane (apply / get / delete / logs). |
 | `picocert`    | Pure-C Ed25519 X.509 generator. Produces `server.crt` + PKCS#8 v1 `server.key` + `internal.spki` for pinning. |
 | `libpicowal.a`| In-process picowal client/server for embedding.                        |
@@ -62,7 +62,7 @@ card:    <capsule-name>
 fields:  image, listen_port, picowal_volume, env, replicas, ...
 ```
 
-`picoctl apply` writes cards into picowald. `picokube` watches the deck
+`picoctl apply` writes cards into picowald. `picohost` watches the deck
 and reconciles processes to match. Card size matches the host filesystem
 sector size by default (typically 4 KiB on Linux ext4/xfs) so each
 record is a single sector write — atomic and crash-safe.
@@ -77,7 +77,7 @@ non-HTTP ingress. Existing v1 cards continue to decode because the new
 fields are appended as optional extensions.
 
 ```sh
-bin/picoctl --sock /run/picokube.sock capsules apply alpha \
+bin/picoctl --sock /run/picohost.sock capsules apply alpha \
   --uid 12000 --gid 12000 \
   --www /srv/alpha/www \
   --exec /srv/alpha/bin/alpha \
@@ -130,7 +130,7 @@ loopback-only until an authenticated remote control scheme exists:
 
 ```sh
 bin/picoproxy --data /var/lib/picocluster/state.db \
-  --control 127.0.0.1:17070=/run/picokube.sock
+  --control 127.0.0.1:17070=/run/picohost.sock
 
 bin/picoctl --url http://127.0.0.1:17070 capsules list
 ```
@@ -199,7 +199,7 @@ sibling directory (`../metalserver`).
 git clone https://github.com/WillEastbury/picoweb.git ../metalserver
 git clone https://github.com/WillEastbury/picocluster.git
 cd picocluster
-make             # builds bin/{picowald,picoproxy,picokube,picoctl,picocert}
+make             # builds bin/{picowald,picoproxy,picohost,picoctl,picocert}
                  # and lib/{libpicowal.a,libpwtls.a}
 make test        # runs all six e2e suites
 sudo make install PREFIX=/usr/local
@@ -217,7 +217,7 @@ builds the `picoweb` capsule binary from `../metalserver` with the
 ```sh
 # 1. Bring up the WAL and the supervisor
 sudo bin/picowald  --state /var/lib/picocluster/state.db &
-sudo bin/picokube  --picowald 127.0.0.1:7777 &
+sudo bin/picohost  --picowald 127.0.0.1:7777 &
 
 # 2. Mint a cert and start the public proxy
 sudo bin/picocert  --host www.example.com --out /etc/picocluster/tls/www.example.com
@@ -248,7 +248,7 @@ make test
 | `e2e_offload`      | Real TLS 1.3 handshake (`openssl s_client`) through `picoproxy`. |
 | `e2e_picoctl`      | CLI ↔ control-plane round-trip.                                 |
 | `e2e_proxy`        | SNI routing without TLS offload (pass-through).                  |
-| `e2e_supervisor`   | picokube spawns / restarts / reaps capsules.                     |
+| `e2e_supervisor`   | picohost spawns / restarts / reaps capsules.                     |
 
 ---
 

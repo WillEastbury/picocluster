@@ -2,7 +2,7 @@
  * tiny_http — a 50-line HTTP/1.0 server for picoproxy e2e tests.
  *
  * Listens on 127.0.0.1:<port> (port from --port http:PORT[:HOST]
- * which is the same arg format picokube passes capsules). Replies
+ * which is the same arg format picohost passes capsules). Replies
  * "hello from <name>\n" to any request.
  */
 

@@ -1,5 +1,5 @@
 /*
- * picoctl — CLI for picokube's Unix-socket control plane.
+ * picoctl — CLI for picohost's Unix-socket control plane.
  *
  * Usage:
  *   picoctl [--sock PATH|--url http://HOST:PORT] version

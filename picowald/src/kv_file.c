@@ -277,7 +277,7 @@ uint32_t picowal_max_value(const picowal_t *h) {
 /* ----- write path -------------------------------------------------- */
 
 /* Acquire an OFD lock on the superblock range so cross-process
- * writers (picokube + picowald) are serialised. Within a process,
+ * writers (picohost + picowald) are serialised. Within a process,
  * the mutex provides the same. */
 static int acquire_writer_lock(picowal_t *h) {
     struct flock fl = {0};

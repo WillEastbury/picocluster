@@ -3,9 +3,9 @@
 # Builds:
 #   bin/picowald         (Linux picowal daemon)
 #   bin/picoproxy        (SNI/Host + TLS offload proxy)
-#   bin/picokube         (supervisor + control plane)
+#   bin/picohost         (supervisor + control plane)
 #   bin/picoctl          (CLI)
-#   lib/libpicowal.a     (in-process picowal for picokube + picoweb api hook)
+#   lib/libpicowal.a     (in-process picowal for picohost + picoweb api hook)
 #
 # Convention: each component has its own Makefile that honours
 # the standard CC/CFLAGS/LDFLAGS/PREFIX/DESTDIR knobs.
@@ -16,7 +16,7 @@ DESTDIR    ?=
 BIN_DIR    := $(CURDIR)/bin
 LIB_DIR    := $(CURDIR)/lib
 
-COMPONENTS := picowald picoproxy picokube picoctl picocert pwtls
+COMPONENTS := picowald picoproxy picohost picoctl picocert pwtls
 
 .PHONY: all clean test install $(COMPONENTS) dirs lib
 
@@ -37,8 +37,8 @@ picowald: dirs
 picoproxy: dirs lib
 	$(MAKE) -C picoproxy BIN_DIR=$(BIN_DIR) LIB_DIR=$(LIB_DIR)
 
-picokube: dirs lib
-	$(MAKE) -C picokube BIN_DIR=$(BIN_DIR) LIB_DIR=$(LIB_DIR)
+picohost: dirs lib
+	$(MAKE) -C picohost BIN_DIR=$(BIN_DIR) LIB_DIR=$(LIB_DIR)
 
 picoctl: dirs
 	$(MAKE) -C picoctl BIN_DIR=$(BIN_DIR)
@@ -58,6 +58,6 @@ install: all
 	install -d $(DESTDIR)$(PREFIX)/lib
 	install -m 0755 $(BIN_DIR)/picowald  $(DESTDIR)$(PREFIX)/bin/picowald
 	install -m 0755 $(BIN_DIR)/picoproxy $(DESTDIR)$(PREFIX)/bin/picoproxy
-	install -m 0755 $(BIN_DIR)/picokube  $(DESTDIR)$(PREFIX)/bin/picokube
+	install -m 0755 $(BIN_DIR)/picohost  $(DESTDIR)$(PREFIX)/bin/picohost
 	install -m 0755 $(BIN_DIR)/picoctl   $(DESTDIR)$(PREFIX)/bin/picoctl
 	install -m 0644 $(LIB_DIR)/libpicowal.a $(DESTDIR)$(PREFIX)/lib/libpicowal.a

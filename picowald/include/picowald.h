@@ -2,7 +2,7 @@
  * picowald — Linux picowal daemon.
  *
  * Shared public header used by the daemon, the library
- * (libpicowal.a), and downstream consumers (picokube, picoweb's
+ * (libpicowal.a), and downstream consumers (picohost, picoweb's
  * api_picowal hook).
  *
  * Wire-protocol constants and on-file structures live alongside the

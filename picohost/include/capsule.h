@@ -25,8 +25,8 @@
  *       [ext_magic:2 = 0x5843]["capsule extension TLVs"...]
  *       TLV: [tag:1][len:1][value:len]
  */
-#ifndef PICOKUBE_CAPSULE_H
-#define PICOKUBE_CAPSULE_H
+#ifndef PICOHOST_CAPSULE_H
+#define PICOHOST_CAPSULE_H
 
 #include <stdbool.h>
 #include <stddef.h>

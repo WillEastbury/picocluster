@@ -1,11 +1,11 @@
 #!/bin/bash
-# e2e_supervisor.sh — exercise picokube's spawn/reconcile/terminate path
+# e2e_supervisor.sh — exercise picohost's spawn/reconcile/terminate path
 # with a fake capsule binary.
 
 set -e
 cd /mnt/c/source/picocluster
 
-pkill -9 -f picokube 2>/dev/null || true
+pkill -9 -f picohost 2>/dev/null || true
 rm -f /tmp/pk.db /tmp/pk.sock
 rm -rf /tmp/pkroot
 mkdir -p /tmp/pkroot/alpha/www
@@ -15,11 +15,11 @@ mkdir -p /tmp/picocluster-logs
 cc -O2 -Wall tests/fake_capsule.c -o /tmp/fake_capsule
 chmod 755 /tmp/fake_capsule
 
-nohup ./bin/picokube --data /tmp/pk.db --sock /tmp/pk.sock >/tmp/picokube.log 2>&1 &
+nohup ./bin/picohost --data /tmp/pk.db --sock /tmp/pk.sock >/tmp/picohost.log 2>&1 &
 PK_PID=$!
 disown
 sleep 1
-echo "=== picokube up pid=$PK_PID ==="
+echo "=== picohost up pid=$PK_PID ==="
 
 MY_UID=$(id -u)
 MY_GID=$(id -g)
@@ -38,7 +38,7 @@ pgrep -f "fake_capsule" | head -5 || true
 PIDS_BEFORE=$(pgrep -cf "fake_capsule" || echo 0)
 if [ "$PIDS_BEFORE" -lt 1 ]; then
     echo "FAIL: no fake_capsule running"
-    echo "--- picokube log ---"; cat /tmp/picokube.log
+    echo "--- picohost log ---"; cat /tmp/picohost.log
     echo "--- alpha log ---"; cat /tmp/picocluster-logs/alpha.log 2>/dev/null || true
     kill $PK_PID 2>/dev/null || true
     exit 1
@@ -59,7 +59,7 @@ sleep 4
 PIDS_AFTER=$(pgrep -cf "fake_capsule" || echo 0)
 if [ "$PIDS_AFTER" -gt 0 ]; then
     echo "FAIL: $PIDS_AFTER fake_capsule still alive after disable"
-    cat /tmp/picokube.log
+    cat /tmp/picohost.log
     kill $PK_PID 2>/dev/null || true
     exit 1
 fi
@@ -75,7 +75,7 @@ sleep 4
 PIDS_RESPAWN=$(pgrep -cf "fake_capsule" || echo 0)
 if [ "$PIDS_RESPAWN" -lt 1 ]; then
     echo "FAIL: no respawn"
-    cat /tmp/picokube.log
+    cat /tmp/picohost.log
     kill $PK_PID 2>/dev/null || true
     exit 1
 fi
@@ -92,7 +92,7 @@ if [ "$PIDS_FINAL" -gt 0 ]; then
 fi
 echo "=== card-delete also stopped capsule ==="
 
-echo "=== shutdown picokube ==="
+echo "=== shutdown picohost ==="
 kill $PK_PID
 wait $PK_PID 2>/dev/null || true
 

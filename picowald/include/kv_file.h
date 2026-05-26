@@ -26,7 +26,7 @@
  *
  * Read path is lock-free: in-memory index lookup, mmap read.
  *
- * Concurrent picowald + picokube processes both write through this
+ * Concurrent picowald + picohost processes both write through this
  * file: the F_OFD_SETLKW serialises writers; readers use a seqcount-
  * style check on the superblock to detect a write in flight.
  */

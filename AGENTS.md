@@ -10,7 +10,7 @@ picocluster is a small C codebase organised by binary:
 picocluster/
 ├── picowald/      # UDP WAL daemon + libpicowal.a
 ├── picoproxy/     # SNI/Host TCP forwarder + TLS offload
-├── picokube/      # Root supervisor + HTTP control plane (Unix socket)
+├── picohost/      # Root supervisor + HTTP control plane (Unix socket)
 ├── picoctl/       # CLI client
 ├── picocert/      # Pure-C Ed25519 X.509 generator
 ├── pwtls/         # Builds lib/libpwtls.a from ../metalserver crypto + tls
@@ -35,7 +35,7 @@ change reverted.
 
 1. **No third-party runtime dependencies.** No OpenSSL, no mbedTLS,
    no libuv, no libevent, no JSON-C, no YAML libraries. The only
-   things `picoproxy` / `picokube` / etc. may link against are
+   things `picoproxy` / `picohost` / etc. may link against are
    libc and our own static libs (`libpicowal.a`, `libpwtls.a`).
    `openssl`, `nc`, `curl` may appear in **tests** as external
    clients — never in production binaries.
@@ -164,7 +164,7 @@ consumer added `crypto/` to its include path.
 | Change SNI routing                         | `picoproxy/src/main.c` route_lookup |
 | Change TLS handshake behaviour             | `../metalserver/userspace/tls/`     |
 | Add a `picoctl` subcommand                 | `picoctl/src/`                      |
-| Change capsule spawn / hardening           | `picokube/src/spawn.c`              |
+| Change capsule spawn / hardening           | `picohost/src/spawn.c`              |
 | Change cert format                         | `picocert/src/picocert.c`           |
 | Add a new e2e test                         | `tests/e2e_*.sh`                    |
 

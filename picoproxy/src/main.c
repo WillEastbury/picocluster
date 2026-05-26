@@ -8,7 +8,7 @@
  * picowald-backed routing table, then splice()s bytes both ways.
  *
  * Routing table is built by reading capsule cards from state.db
- * via libpicowal.a (same pack/format picokube writes). Refreshed
+ * via libpicowal.a (same pack/format picohost writes). Refreshed
  * every REFRESH_MS, or on SIGHUP. Per-connection lookups take a
  * snapshot pointer via an rwlock; the refresher swaps pointers
  * under the write lock and frees the old table after a grace.
@@ -23,7 +23,7 @@
 
 #include "picowald.h"
 #include "capsule.h"
-#include "picokube.h"
+#include "picohost.h"
 #include "tls_offload.h"
 
 #include <arpa/inet.h>
@@ -111,7 +111,7 @@ static void logmsg(const char *fmt, ...) {
 /* ---------- routing table build from picowald cards ---------- */
 
 static route_table_t *table_build(void) {
-    /* Reopen picowal so we see any new cards written by picokube since
+    /* Reopen picowal so we see any new cards written by picohost since
      * our last open. (kv_file builds the in-memory index at open and
      * does not invalidate it on external writes.) */
     if (g_wal) picowal_close(g_wal);
@@ -123,13 +123,13 @@ static route_table_t *table_build(void) {
 
     /* List cards in the capsules pack. */
     uint32_t ids[512];
-    int n = picowal_list(g_wal, PICOKUBE_PACK_CAPSULES, ids, 512);
+    int n = picowal_list(g_wal, PICOHOST_PACK_CAPSULES, ids, 512);
     if (n < 0) n = 0;
 
     for (int i = 0; i < n && t->count < MAX_ROUTES; i++) {
         uint8_t buf[2048];
         uint32_t len = 0;
-        if (picowal_get(g_wal, PICOKUBE_PACK_CAPSULES, ids[i], buf, sizeof buf, &len) != 0) continue;
+        if (picowal_get(g_wal, PICOHOST_PACK_CAPSULES, ids[i], buf, sizeof buf, &len) != 0) continue;
         capsule_t c;
         if (capsule_decode(buf, (size_t)len, &c) != 0) continue;
         if (!(c.flags & CAPSULE_FLAG_ENABLED)) continue;
@@ -527,7 +527,7 @@ static void *accept_thread(void *arg) {
     logmsg("listening %s:%u kind=%d", L->bind_host[0] ? L->bind_host : "0.0.0.0", L->port, L->kind);
     if (L->kind == PX_CONTROL) {
         logmsg("WARNING: control bridge on %s:%u has NO authentication — "
-               "any local process can drive picokube. Restrict at host firewall.",
+               "any local process can drive picohost. Restrict at host firewall.",
                L->bind_host, L->port);
     }
 
@@ -616,7 +616,7 @@ static void usage(void) {
         "  --certs-dir DIR   load <DIR>/<host>/server.{crt,key}\n"
         "                    (use bin/picocert to mint)\n"
         "  --tcp/--udp       generic L4 forwarding from capsule tcp/udp cards\n"
-        "  --control         loopback-only TCP bridge to picokube's Unix socket\n");
+        "  --control         loopback-only TCP bridge to picohost's Unix socket\n");
 }
 
 static int add_listener(int kind, const char *spec, const char *control_sock) {

@@ -1,12 +1,12 @@
 #!/bin/bash
-# e2e_proxy.sh — full data-flow: picokube spawns two HTTP capsules,
+# e2e_proxy.sh — full data-flow: picohost spawns two HTTP capsules,
 # picoproxy routes by Host: header. Curl hits proxy, sees both
 # distinct responses depending on the Host header.
 
 set -e
 cd /mnt/c/source/picocluster
 
-pkill -9 -f picokube  2>/dev/null || true
+pkill -9 -f picohost  2>/dev/null || true
 pkill -9 -f picoproxy 2>/dev/null || true
 pkill -9 -f tiny_http 2>/dev/null || true
 rm -f /tmp/pk.db /tmp/pk.sock
@@ -25,7 +25,7 @@ exec /tmp/tiny_http --name beta "$@"
 EOF
 chmod 755 /tmp/cap_alpha.sh /tmp/cap_beta.sh
 
-nohup ./bin/picokube  --data /tmp/pk.db --sock /tmp/pk.sock >/tmp/picokube.log  2>&1 &
+nohup ./bin/picohost  --data /tmp/pk.db --sock /tmp/pk.sock >/tmp/picohost.log  2>&1 &
 PK=$!; disown; sleep 1
 nohup ./bin/picoproxy --data /tmp/pk.db --http 18888               >/tmp/picoproxy.log 2>&1 &
 PX=$!; disown; sleep 1
@@ -68,5 +68,5 @@ pkill -9 -f tiny_http 2>/dev/null || true
 
 if [ "$ok" = "1" ]; then echo "=== ALL OK ==="; exit 0; fi
 echo "--- picoproxy log ---"; cat /tmp/picoproxy.log
-echo "--- picokube log ---";  cat /tmp/picokube.log
+echo "--- picohost log ---";  cat /tmp/picohost.log
 exit 1

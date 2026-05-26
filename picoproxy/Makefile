@@ -10,7 +10,7 @@ MS      := $(CURDIR)/../../metalserver/userspace
 
 CFLAGS  := -O2 -g -Wall -Wextra -Wshadow -Wpedantic -std=c11 \
            -D_GNU_SOURCE -fno-strict-aliasing -fstack-protector-strong
-INCLUDES := -I$(ROOT)/picowald/include -I$(ROOT)/picokube/include \
+INCLUDES := -I$(ROOT)/picowald/include -I$(ROOT)/picohost/include \
             -I$(MS) -I$(MS)/tls -I$(MS)/crypto
 
 .PHONY: all clean test
@@ -25,7 +25,7 @@ obj/main.o: src/main.c | obj
 obj/tls_offload.o: src/tls_offload.c | obj
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ $<
 
-obj/capsule.o: $(ROOT)/picokube/src/capsule.c | obj
+obj/capsule.o: $(ROOT)/picohost/src/capsule.c | obj
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ $<
 
 OBJ := obj/main.o obj/tls_offload.o obj/capsule.o

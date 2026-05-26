@@ -32,7 +32,7 @@ echo '=== ls shows both ==='
 
 echo '=== capsule can reference artifact wwwroot ==='
 rm -f /tmp/pk.db /tmp/pk.sock
-./bin/picokube --data /tmp/pk.db --sock /tmp/pk.sock >/tmp/pk.log 2>&1 &
+./bin/picohost --data /tmp/pk.db --sock /tmp/pk.sock >/tmp/pk.log 2>&1 &
 PK=$!
 sleep 1
 ./bin/picoctl --sock /tmp/pk.sock capsules apply web \

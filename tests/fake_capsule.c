@@ -1,7 +1,7 @@
 /*
  * fake_capsule — a tiny test capsule binary.
  *
- * Used by tests/e2e_supervisor.sh to verify picokube spawns,
+ * Used by tests/e2e_supervisor.sh to verify picohost spawns,
  * supervises, and terminates capsule processes correctly without
  * needing a real picoweb install. Prints argv+envp to stdout and
  * sleeps until SIGTERM.

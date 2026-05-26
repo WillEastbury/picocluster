@@ -1,4 +1,4 @@
-# picokube — supervisor + Unix-socket control plane
+# picohost — supervisor + Unix-socket control plane
 #
 # Links against libpicowal.a (built by picowald's Makefile) for the
 # in-process authoritative path against state.db.
@@ -20,7 +20,7 @@ SRC := \
 	src/supervisor.c
 
 OBJ := $(SRC:%.c=$(OBJ_DIR)/%.o)
-BIN := $(BIN_DIR)/picokube
+BIN := $(BIN_DIR)/picohost
 
 # Pick up the public picowal API header from picowald/include.
 INCLUDES := -Iinclude -I../picowald/include
@@ -39,7 +39,7 @@ $(OBJ_DIR) $(BIN_DIR):
 	@mkdir -p $@
 
 test: $(BIN)
-	@echo "(picokube tests run via tests/ at top level)"
+	@echo "(picohost tests run via tests/ at top level)"
 
 clean:
 	rm -rf $(OBJ_DIR) $(BIN)

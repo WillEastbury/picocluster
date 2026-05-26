@@ -13,7 +13,7 @@
 #include "capsule.h"
 
 /* ------------------------------------------------------------------ */
-/* LE helpers — duplicated rather than shared, picokube and picowald  */
+/* LE helpers — duplicated rather than shared, picohost and picowald  */
 /* are different binaries.                                            */
 /* ------------------------------------------------------------------ */
 

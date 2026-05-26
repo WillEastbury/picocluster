@@ -1,5 +1,5 @@
 /*
- * supervisor.c — picokube fork+exec+reap reconciler.
+ * supervisor.c — picohost fork+exec+reap reconciler.
  *
  * Lifecycle states per slot:
  *   EMPTY       — slot free
@@ -52,7 +52,7 @@
 #include <grp.h>
 
 #include "picowald.h"
-#include "picokube.h"
+#include "picohost.h"
 #include "capsule.h"
 #include "supervisor.h"
 
@@ -474,7 +474,7 @@ static void reap_zombies(void) {
         if (s) note_exit(s, st);
         pthread_mutex_unlock(&g_procs_mu);
         if (!s) {
-            fprintf(stderr, "picokube: reaped unknown pid %d status=%d\n",
+            fprintf(stderr, "picohost: reaped unknown pid %d status=%d\n",
                     (int)pid, st);
         }
     }
@@ -482,7 +482,7 @@ static void reap_zombies(void) {
 
 static void load_desired(capsule_t *out, uint64_t *out_hash, uint32_t card_id) {
     uint8_t buf[4096]; uint32_t got = 0;
-    if (picowal_get(g_state, PICOKUBE_PACK_CAPSULES, card_id,
+    if (picowal_get(g_state, PICOHOST_PACK_CAPSULES, card_id,
                     buf, sizeof buf, &got) != PICOWAL_API_OK) {
         out->flags = 0; out->name[0] = '\0';
         *out_hash = 0;
@@ -498,7 +498,7 @@ static void load_desired(capsule_t *out, uint64_t *out_hash, uint32_t card_id) {
 
 static void reconcile(void) {
     uint32_t ids[256];
-    uint32_t n = picowal_list(g_state, PICOKUBE_PACK_CAPSULES, ids, 256);
+    uint32_t n = picowal_list(g_state, PICOHOST_PACK_CAPSULES, ids, 256);
 
     /* Track which slots are still desired, so we can GC the rest. */
     bool slot_seen[MAX_PROCS] = {0};
@@ -518,7 +518,7 @@ static void reconcile(void) {
             if (!desired) continue;
             s = slot_alloc();
             if (!s) {
-                fprintf(stderr, "picokube: out of proc slots\n"); continue;
+                fprintf(stderr, "picohost: out of proc slots\n"); continue;
             }
             memset(s, 0, sizeof *s);
             s->state = SLOT_BACKING_OFF;
@@ -554,7 +554,7 @@ static void reconcile(void) {
             s->card_hash = hash;
             pid_t pid = spawn_capsule(&c, err, sizeof err);
             if (pid <= 0) {
-                fprintf(stderr, "picokube: spawn %s failed: %s\n",
+                fprintf(stderr, "picohost: spawn %s failed: %s\n",
                         c.name, err[0] ? err : "unknown");
                 s->restart_count++;
                 uint64_t b = BACKOFF_MIN_MS;
@@ -566,7 +566,7 @@ static void reconcile(void) {
             s->pid = pid;
             s->state = SLOT_RUNNING;
             s->start_ms = now;
-            fprintf(stderr, "picokube: spawned %s pid=%d\n", c.name, (int)pid);
+            fprintf(stderr, "picohost: spawned %s pid=%d\n", c.name, (int)pid);
         }
     }
 
@@ -580,7 +580,7 @@ static void reconcile(void) {
             if (now >= s->terminate_deadline_ms) slot_force_kill(s);
         } else {
             /* BACKING_OFF + card gone -> free slot. */
-            fprintf(stderr, "picokube: forgetting %s (card removed)\n", s->name);
+            fprintf(stderr, "picohost: forgetting %s (card removed)\n", s->name);
             memset(s, 0, sizeof *s);
         }
     }
@@ -643,7 +643,7 @@ static void *sup_thread(void *arg) {
 /* Public start/stop                                                  */
 /* ------------------------------------------------------------------ */
 
-int picokube_supervisor_pre_thread_init(void) {
+int picohost_supervisor_pre_thread_init(void) {
     sigset_t mask;
     sigemptyset(&mask);
     sigaddset(&mask, SIGCHLD);
@@ -651,7 +651,7 @@ int picokube_supervisor_pre_thread_init(void) {
     return 0;
 }
 
-int picokube_supervisor_start(picowal_t *h) {
+int picohost_supervisor_start(picowal_t *h) {
     if (!h) return -1;
     g_state = h;
     memset(g_procs, 0, sizeof g_procs);
@@ -677,7 +677,7 @@ int picokube_supervisor_start(picowal_t *h) {
     return 0;
 }
 
-void picokube_supervisor_stop(void) {
+void picohost_supervisor_stop(void) {
     if (!g_running) return;
     g_running = 0;
     if (g_stopfd[1] >= 0) { char c = 0; (void)!write(g_stopfd[1], &c, 1); }
@@ -687,7 +687,7 @@ void picokube_supervisor_stop(void) {
                             g_stopfd[0] = g_stopfd[1] = -1; }
 }
 
-int picokube_supervisor_running_count(void) {
+int picohost_supervisor_running_count(void) {
     int n = 0;
     pthread_mutex_lock(&g_procs_mu);
     for (int i = 0; i < MAX_PROCS; i++)

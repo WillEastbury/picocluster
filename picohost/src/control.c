@@ -1,5 +1,5 @@
 /*
- * control.c — picokube Unix-socket control plane.
+ * control.c — picohost Unix-socket control plane.
  *
  * Single-threaded poll loop. One request per connection, fixed-size
  * buffers, no chunked encoding, no keep-alive. Bodies cap at
@@ -20,7 +20,7 @@
 #include <poll.h>
 
 #include "picowald.h"
-#include "picokube.h"
+#include "picohost.h"
 #include "capsule.h"
 #include "control.h"
 
@@ -219,7 +219,7 @@ static ssize_t read_full(int fd, void *buf, size_t need) {
 
 static void handle_capsules_list(int fd) {
     uint32_t ids[1024];
-    uint32_t n = picowal_list(g_state, PICOKUBE_PACK_CAPSULES, ids, 1024);
+    uint32_t n = picowal_list(g_state, PICOHOST_PACK_CAPSULES, ids, 1024);
 
     /* Build JSON: [{"name":..,"card":..}, ...] */
     char out[16384];
@@ -232,7 +232,7 @@ static void handle_capsules_list(int fd) {
     for (uint32_t i = 0; i < n; i++) {
         uint8_t  buf[4096];
         uint32_t got = 0;
-        if (picowal_get(g_state, PICOKUBE_PACK_CAPSULES, ids[i],
+        if (picowal_get(g_state, PICOHOST_PACK_CAPSULES, ids[i],
                         buf, sizeof buf, &got) != PICOWAL_API_OK) continue;
         capsule_t c;
         if (capsule_decode(buf, got, &c) != 0) continue;
@@ -257,7 +257,7 @@ static void handle_capsule_get(int fd, const char *name) {
     uint32_t cid = capsule_card_id(name);
     uint8_t  buf[4096];
     uint32_t got = 0;
-    picowal_api_status_t st = picowal_get(g_state, PICOKUBE_PACK_CAPSULES, cid,
+    picowal_api_status_t st = picowal_get(g_state, PICOHOST_PACK_CAPSULES, cid,
                                           buf, sizeof buf, &got);
     if (st == PICOWAL_API_NOT_FOUND) { send_404(fd); return; }
     if (st != PICOWAL_API_OK)        { send_500(fd, "get"); return; }
@@ -281,7 +281,7 @@ static void handle_capsule_put(int fd, const char *name,
         return;
     }
     uint32_t cid = capsule_card_id(name);
-    picowal_api_status_t st = picowal_put(g_state, PICOKUBE_PACK_CAPSULES,
+    picowal_api_status_t st = picowal_put(g_state, PICOHOST_PACK_CAPSULES,
                                           cid, body, (uint32_t)blen);
     if (st != PICOWAL_API_OK) { send_500(fd, "put"); return; }
     char out[4096];
@@ -291,7 +291,7 @@ static void handle_capsule_put(int fd, const char *name,
 
 static void handle_capsule_delete(int fd, const char *name) {
     uint32_t cid = capsule_card_id(name);
-    picowal_api_status_t st = picowal_delete(g_state, PICOKUBE_PACK_CAPSULES, cid);
+    picowal_api_status_t st = picowal_delete(g_state, PICOHOST_PACK_CAPSULES, cid);
     if (st == PICOWAL_API_NOT_FOUND) { send_404(fd); return; }
     if (st != PICOWAL_API_OK)        { send_500(fd, "delete"); return; }
     send_text(fd, 200, "OK", "deleted\n");
@@ -343,8 +343,8 @@ static void dispatch_conn(int fd) {
     if (strcmp(r.method, "GET") == 0 && strcmp(r.path, "/version") == 0) {
         char buf[128];
         snprintf(buf, sizeof buf,
-            "{\"name\":\"picokube\",\"version\":\"%d.%d.%d\"}\n",
-            PICOKUBE_VERSION_MAJOR, PICOKUBE_VERSION_MINOR, PICOKUBE_VERSION_PATCH);
+            "{\"name\":\"picohost\",\"version\":\"%d.%d.%d\"}\n",
+            PICOHOST_VERSION_MAJOR, PICOHOST_VERSION_MINOR, PICOHOST_VERSION_PATCH);
         send_json(fd, 200, "OK", buf);
         return;
     }
@@ -413,7 +413,7 @@ static void *control_thread(void *arg) {
 /* Start / stop                                                       */
 /* ------------------------------------------------------------------ */
 
-int picokube_control_start(picowal_t *h, const char *sock_path) {
+int picohost_control_start(picowal_t *h, const char *sock_path) {
     if (!h || !sock_path) return -1;
     if (strlen(sock_path) >= sizeof g_sock_path) return -1;
     strcpy(g_sock_path, sock_path);
@@ -464,7 +464,7 @@ int picokube_control_start(picowal_t *h, const char *sock_path) {
     return 0;
 }
 
-void picokube_control_stop(void) {
+void picohost_control_stop(void) {
     if (!g_running) return;
     g_running = 0;
     if (g_stopfd[1] >= 0) { char c = 0; (void)!write(g_stopfd[1], &c, 1); }
