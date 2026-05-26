@@ -43,6 +43,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -54,11 +55,20 @@
 #define MAX_ROUTES      256
 #define MAX_LISTENERS   8
 
+#define PX_HTTP         0
+#define PX_TLS          1
+#define PX_TLS_OFFLOAD  2
+#define PX_TCP          3
+#define PX_UDP          4
+#define PX_CONTROL      5
+
 typedef struct {
     char     host[128];
+    char     bind_host[64];     /* "" = any/route default */
+    uint16_t bind_port;
     char     upstream_host[128]; /* "" = 127.0.0.1 */
     uint16_t upstream_port;
-    uint8_t  proto;              /* 0=http 1=https-passthrough 2=https-offload */
+    uint8_t  proto;              /* capsule proto */
 } route_t;
 
 typedef struct {
@@ -69,8 +79,9 @@ typedef struct {
 
 typedef struct {
     uint16_t port;
-    int      tls;     /* 1 = parse SNI passthrough; 0 = HTTP Host;
-                         2 = parse SNI + terminate TLS (offload) */
+    int      kind;
+    char     bind_host[64];      /* "" = 0.0.0.0 */
+    char     control_sock[256];  /* only for PX_CONTROL */
 } listener_t;
 
 static picowal_t        *g_wal;
@@ -125,19 +136,42 @@ static route_table_t *table_build(void) {
 
         for (size_t L = 0; L < c.num_listeners && t->count < MAX_ROUTES; L++) {
             capsule_listener_t *ln = &c.listeners[L];
-            if (ln->host[0] == 0) continue;       /* needs explicit hostname */
             route_t *r = &t->routes[t->count++];
-            /* lowercase the host for case-insensitive match */
-            size_t hl = strnlen(ln->host, sizeof r->host - 1);
-            for (size_t k = 0; k < hl; k++) r->host[k] = (char)tolower((unsigned char)ln->host[k]);
-            r->host[hl] = 0;
+            if (ln->proto == CAPSULE_PROTO_TCP || ln->proto == CAPSULE_PROTO_UDP) {
+                size_t bl = strnlen(ln->host, sizeof r->bind_host - 1);
+                memcpy(r->bind_host, ln->host, bl);
+                r->bind_host[bl] = 0;
+                r->bind_port = ln->bind_port ? ln->bind_port : ln->port;
+            } else {
+                if (ln->host[0] == 0) { t->count--; continue; } /* needs explicit hostname */
+                size_t hl = strnlen(ln->host, sizeof r->host - 1);
+                for (size_t k = 0; k < hl; k++) r->host[k] = (char)tolower((unsigned char)ln->host[k]);
+                r->host[hl] = 0;
+            }
             r->upstream_host[0] = 0;              /* always 127.0.0.1 for capsules */
             r->upstream_port = ln->port;
             r->proto = ln->proto;
         }
     }
+
     t->refcnt = 1;
     return t;
+}
+
+static const route_t *route_lookup_l4(const route_table_t *t, int kind,
+                                      const char *bind_host, uint16_t bind_port)
+{
+    if (!t) return NULL;
+    uint8_t want = (kind == PX_UDP) ? CAPSULE_PROTO_UDP : CAPSULE_PROTO_TCP;
+    for (size_t i = 0; i < t->count; i++) {
+        const route_t *r = &t->routes[i];
+        if (r->proto != want) continue;
+        if (r->bind_port != bind_port) continue;
+        if (r->bind_host[0] && bind_host && bind_host[0] &&
+            strcmp(r->bind_host, bind_host) != 0) continue;
+        return r;
+    }
+    return NULL;
 }
 
 static route_table_t *table_acquire(void) {
@@ -159,6 +193,12 @@ static void table_swap(route_table_t *fresh) {
     table_release(old);
 }
 
+/* NB: the 4th arg's numeric values intentionally match the legacy
+ * 0=http / 1=tls-passthrough / 2=tls-offload mapping. Callers now
+ * pass `w.kind` which is one of the PX_* constants — only PX_HTTP=0,
+ * PX_TLS=1, PX_TLS_OFFLOAD=2 reach this function (PX_TCP/PX_UDP are
+ * handled by route_lookup_l4, PX_CONTROL doesn't route at all). Keep
+ * the PX_HTTP/TLS/TLS_OFFLOAD numeric values stable or this breaks. */
 static const route_t *route_lookup(const route_table_t *t,
                                    const char *host, uint16_t port, int tls)
 {
@@ -340,7 +380,7 @@ static void shuttle(int c, int u) {
     close(pcu[0]); close(pcu[1]); close(puc[0]); close(puc[1]);
 }
 
-static int connect_upstream(uint16_t port) {
+static int connect_upstream_tcp(uint16_t port) {
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     int yes = 1;
@@ -353,26 +393,106 @@ static int connect_upstream(uint16_t port) {
     return fd;
 }
 
+static int connect_unix_sock(const char *path) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un sa = {0};
+    sa.sun_family = AF_UNIX;
+    strncpy(sa.sun_path, path, sizeof sa.sun_path - 1);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
+        int e = errno; close(fd); errno = e; return -1;
+    }
+    return fd;
+}
+
+static int parse_bind_spec(const char *spec, char *host, size_t hostcap, uint16_t *port) {
+    const char *colon = strrchr(spec, ':');
+    const char *port_s = spec;
+    host[0] = '\0';
+    if (colon) {
+        size_t hl = (size_t)(colon - spec);
+        if (hl >= hostcap) return -1;
+        memcpy(host, spec, hl); host[hl] = '\0';
+        port_s = colon + 1;
+    }
+    char *end = NULL;
+    long p = strtol(port_s, &end, 10);
+    if (!end || *end || p <= 0 || p > 65535) return -1;
+    *port = (uint16_t)p;
+    return 0;
+}
+
+static int bind_inet_socket(int type, const char *host, uint16_t port) {
+    int s = socket(AF_INET, type | SOCK_CLOEXEC, 0);
+    if (s < 0) return -1;
+    int yes = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+    if (type == SOCK_STREAM) setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &yes, sizeof yes);
+    struct sockaddr_in sa = {0};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(port);
+    if (host && host[0]) {
+        if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) {
+            close(s); errno = EINVAL; return -1;
+        }
+    } else {
+        sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    }
+    if (bind(s, (struct sockaddr *)&sa, sizeof sa) < 0) {
+        int e = errno; close(s); errno = e; return -1;
+    }
+    return s;
+}
+
 /* ---------- per-connection worker ---------- */
 
-typedef struct { int fd; uint16_t port; int tls; } work_t;
+typedef struct {
+    int fd;
+    uint16_t port;
+    int kind;
+    char bind_host[64];
+    char control_sock[256];
+} work_t;
 
 static void *conn_worker(void *arg) {
     work_t w = *(work_t *)arg;
     free(arg);
 
+    if (w.kind == PX_CONTROL) {
+        int u = connect_unix_sock(w.control_sock);
+        if (u < 0) { logmsg("control connect %s: %s", w.control_sock, strerror(errno)); close(w.fd); return NULL; }
+        logmsg("control %s:%u -> %s", w.bind_host[0] ? w.bind_host : "0.0.0.0", w.port, w.control_sock);
+        shuttle(w.fd, u);
+        close(w.fd); close(u);
+        return NULL;
+    }
+
+    if (w.kind == PX_TCP) {
+        route_table_t *t = table_acquire();
+        const route_t *r = route_lookup_l4(t, PX_TCP, w.bind_host, w.port);
+        uint16_t up = r ? r->upstream_port : 0;
+        table_release(t);
+        if (!up) { logmsg("no tcp route bind=%s:%u", w.bind_host[0] ? w.bind_host : "*", w.port); close(w.fd); return NULL; }
+        int u = connect_upstream_tcp(up);
+        if (u < 0) { logmsg("tcp upstream connect failed -> 127.0.0.1:%u", up); close(w.fd); return NULL; }
+        logmsg("tcp %s:%u -> 127.0.0.1:%u", w.bind_host[0] ? w.bind_host : "*", w.port, up);
+        shuttle(w.fd, u);
+        close(w.fd); close(u);
+        return NULL;
+    }
+
     char host[256] = {0};
     uint8_t buf[PEEK_MAX];
-    int parse_tls = (w.tls != 0);   /* offload(2) also needs SNI peek */
+    int parse_tls = (w.kind != PX_HTTP);   /* offload also needs SNI peek */
     ssize_t got = peek_with_timeout(w.fd, buf, sizeof buf,
         (int (*)(const uint8_t *, size_t, char *, size_t))(parse_tls ? parse_tls_sni : parse_http_host),
         host, sizeof host);
     if (got < 0 || host[0] == 0) { close(w.fd); return NULL; }
 
     route_table_t *t = table_acquire();
-    const route_t *r = route_lookup(t, host, w.port, w.tls);
+    const route_t *r = route_lookup(t, host, w.port, w.kind);
     if (!r) {
-        logmsg("no route host=%s port=%u tls=%d", host, w.port, w.tls);
+        logmsg("no route host=%s port=%u kind=%d", host, w.port, w.kind);
         table_release(t);
         close(w.fd);
         return NULL;
@@ -380,13 +500,13 @@ static void *conn_worker(void *arg) {
     uint16_t up = r->upstream_port;
     table_release(t);
 
-    int u = connect_upstream(up);
+    int u = connect_upstream_tcp(up);
     if (u < 0) { logmsg("upstream connect failed host=%s -> 127.0.0.1:%u", host, up); close(w.fd); return NULL; }
 
     int yes = 1;
     setsockopt(w.fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof yes);
 
-    if (w.tls == 2) {
+    if (w.kind == PX_TLS_OFFLOAD) {
         logmsg("offload host=%s -> 127.0.0.1:%u", host, up);
         tls_offload_handle(w.fd, u, host);
     } else {
@@ -401,18 +521,15 @@ static void *conn_worker(void *arg) {
 
 static void *accept_thread(void *arg) {
     listener_t *L = (listener_t *)arg;
-    int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int s = bind_inet_socket(SOCK_STREAM, L->bind_host, L->port);
     if (s < 0) { logmsg("socket: %s", strerror(errno)); return NULL; }
-    int yes = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
-    setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &yes, sizeof yes);
-    struct sockaddr_in sa = {0};
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(L->port);
-    sa.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (bind(s, (struct sockaddr *)&sa, sizeof sa) < 0) { logmsg("bind :%u: %s", L->port, strerror(errno)); close(s); return NULL; }
     if (listen(s, 128) < 0) { logmsg("listen :%u: %s", L->port, strerror(errno)); close(s); return NULL; }
-    logmsg("listening :%u tls=%d", L->port, L->tls);
+    logmsg("listening %s:%u kind=%d", L->bind_host[0] ? L->bind_host : "0.0.0.0", L->port, L->kind);
+    if (L->kind == PX_CONTROL) {
+        logmsg("WARNING: control bridge on %s:%u has NO authentication — "
+               "any local process can drive picokube. Restrict at host firewall.",
+               L->bind_host, L->port);
+    }
 
     while (!g_stop) {
         struct pollfd pfd = { .fd = s, .events = POLLIN };
@@ -421,11 +538,52 @@ static void *accept_thread(void *arg) {
         if (c < 0) continue;
         work_t *w = calloc(1, sizeof *w);
         if (!w) { close(c); continue; }
-        w->fd = c; w->port = L->port; w->tls = L->tls;
+        w->fd = c; w->port = L->port; w->kind = L->kind;
+        strncpy(w->bind_host, L->bind_host, sizeof w->bind_host - 1);
+        strncpy(w->control_sock, L->control_sock, sizeof w->control_sock - 1);
         pthread_t th;
         if (pthread_create(&th, NULL, conn_worker, w) != 0) { free(w); close(c); continue; }
         pthread_detach(th);
     }
+    close(s);
+    return NULL;
+}
+
+static void *udp_thread(void *arg) {
+        listener_t *L = (listener_t *)arg;
+        int s = bind_inet_socket(SOCK_DGRAM, L->bind_host, L->port);
+        if (s < 0) { logmsg("udp bind %s:%u: %s", L->bind_host[0] ? L->bind_host : "0.0.0.0", L->port, strerror(errno)); return NULL; }
+        logmsg("udp listening %s:%u", L->bind_host[0] ? L->bind_host : "0.0.0.0", L->port);
+        while (!g_stop) {
+            uint8_t buf[65535];
+            struct sockaddr_in client;
+            socklen_t clen = sizeof client;
+            struct pollfd pfd = { .fd = s, .events = POLLIN };
+            if (poll(&pfd, 1, 500) <= 0) continue;
+            ssize_t n = recvfrom(s, buf, sizeof buf, 0, (struct sockaddr *)&client, &clen);
+            if (n <= 0) continue;
+
+            route_table_t *t = table_acquire();
+            const route_t *r = route_lookup_l4(t, PX_UDP, L->bind_host, L->port);
+            uint16_t up = r ? r->upstream_port : 0;
+            table_release(t);
+            if (!up) { logmsg("no udp route bind=%s:%u", L->bind_host[0] ? L->bind_host : "*", L->port); continue; }
+
+            int u = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+            if (u < 0) continue;
+            struct sockaddr_in usa = {0};
+            usa.sin_family = AF_INET;
+            usa.sin_port = htons(up);
+            usa.sin_addr.s_addr = htonl(0x7F000001);
+            if (sendto(u, buf, (size_t)n, 0, (struct sockaddr *)&usa, sizeof usa) == n) {
+                struct pollfd upfd = { .fd = u, .events = POLLIN };
+                if (poll(&upfd, 1, 250) > 0 && (upfd.revents & POLLIN)) {
+                    ssize_t rn = recv(u, buf, sizeof buf, 0);
+                    if (rn > 0) (void)sendto(s, buf, (size_t)rn, 0, (struct sockaddr *)&client, clen);
+                }
+            }
+            close(u);
+        }
     close(s);
     return NULL;
 }
@@ -447,14 +605,33 @@ static void *refresh_thread(void *arg) { (void)arg;
 static void usage(void) {
     fprintf(stderr,
         "usage: picoproxy --data <state.db> [--http PORT] [--tls PORT]\n"
-        "                 [--tls-offload PORT --certs-dir DIR]...\n"
+        "                 [--tls-offload PORT --certs-dir DIR]\n"
+        "                 [--tcp [HOST:]PORT] [--udp [HOST:]PORT]\n"
+        "                 [--control 127.0.0.1:PORT=SOCK]\n"
         "  --data            path to picowald state.db (read-only)\n"
         "  --http PORT       listen for plaintext HTTP, route by Host:\n"
         "  --tls PORT        listen for TLS, route by SNI (passthrough)\n"
         "  --tls-offload PORT  terminate TLS using metalserver engine\n"
         "                    and forward plaintext to capsule upstream\n"
         "  --certs-dir DIR   load <DIR>/<host>/server.{crt,key}\n"
-        "                    (use bin/picocert to mint)\n");
+        "                    (use bin/picocert to mint)\n"
+        "  --tcp/--udp       generic L4 forwarding from capsule tcp/udp cards\n"
+        "  --control         loopback-only TCP bridge to picokube's Unix socket\n");
+}
+
+static int add_listener(int kind, const char *spec, const char *control_sock) {
+    if (g_nlisteners >= MAX_LISTENERS) return -1;
+    listener_t *L = &g_listeners[g_nlisteners];
+    memset(L, 0, sizeof *L);
+    L->kind = kind;
+    if (parse_bind_spec(spec, L->bind_host, sizeof L->bind_host, &L->port) != 0)
+        return -1;
+    if (control_sock) {
+        if (strcmp(L->bind_host, "127.0.0.1") != 0) return -1;
+        strncpy(L->control_sock, control_sock, sizeof L->control_sock - 1);
+    }
+    g_nlisteners++;
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -467,17 +644,35 @@ int main(int argc, char **argv) {
         { "tls",         required_argument, 0, 'T' },
         { "tls-offload", required_argument, 0, 'O' },
         { "certs-dir",   required_argument, 0, 'C' },
+        { "tcp",         required_argument, 0, 'P' },
+        { "udp",         required_argument, 0, 'U' },
+        { "control",     required_argument, 0, 'A' },
         { "help",        no_argument,       0, 'h' },
         { 0,0,0,0 }
     };
     int c;
-    while ((c = getopt_long(argc, argv, "d:H:T:O:C:h", opts, NULL)) != -1) {
+    while ((c = getopt_long(argc, argv, "d:H:T:O:C:P:U:A:h", opts, NULL)) != -1) {
         switch (c) {
             case 'd': data = optarg; break;
-            case 'H': if (g_nlisteners < MAX_LISTENERS) g_listeners[g_nlisteners++] = (listener_t){ (uint16_t)atoi(optarg), 0 }; break;
-            case 'T': if (g_nlisteners < MAX_LISTENERS) g_listeners[g_nlisteners++] = (listener_t){ (uint16_t)atoi(optarg), 1 }; break;
-            case 'O': if (g_nlisteners < MAX_LISTENERS) { g_listeners[g_nlisteners++] = (listener_t){ (uint16_t)atoi(optarg), 2 }; want_offload = 1; } break;
+            case 'H': if (add_listener(PX_HTTP, optarg, NULL) != 0) { usage(); return 2; } break;
+            case 'T': if (add_listener(PX_TLS, optarg, NULL) != 0) { usage(); return 2; } break;
+            case 'O': if (add_listener(PX_TLS_OFFLOAD, optarg, NULL) != 0) { usage(); return 2; } want_offload = 1; break;
             case 'C': certs_dir = optarg; break;
+            case 'P': if (add_listener(PX_TCP, optarg, NULL) != 0) { usage(); return 2; } break;
+            case 'U': if (add_listener(PX_UDP, optarg, NULL) != 0) { usage(); return 2; } break;
+            case 'A': {
+                char tmp[512];
+                if (strlen(optarg) >= sizeof tmp) { usage(); return 2; }
+                strcpy(tmp, optarg);
+                char *eq = strchr(tmp, '=');
+                if (!eq) { usage(); return 2; }
+                *eq++ = '\0';
+                if (add_listener(PX_CONTROL, tmp, eq) != 0) {
+                    fprintf(stderr, "picoproxy: --control must bind 127.0.0.1 only\n");
+                    return 2;
+                }
+                break;
+            }
             case 'h': default: usage(); return c == 'h' ? 0 : 2;
         }
     }
@@ -508,8 +703,9 @@ int main(int argc, char **argv) {
     pthread_t ths[MAX_LISTENERS + 1];
     int nth = 0;
     for (int i = 0; i < g_nlisteners; i++) {
-        if (pthread_create(&ths[nth++], NULL, accept_thread, &g_listeners[i]) != 0) {
-            logmsg("pthread_create accept"); return 1;
+        void *(*fn)(void *) = (g_listeners[i].kind == PX_UDP) ? udp_thread : accept_thread;
+        if (pthread_create(&ths[nth++], NULL, fn, &g_listeners[i]) != 0) {
+            logmsg("pthread_create listener"); return 1;
         }
     }
     if (pthread_create(&ths[nth++], NULL, refresh_thread, NULL) != 0) {

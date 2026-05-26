@@ -20,20 +20,28 @@ TLS_C := $(TLS_SRC)/engine.c $(TLS_SRC)/handshake.c $(TLS_SRC)/cert.c \
          $(TLS_SRC)/record.c $(TLS_SRC)/keysched.c $(TLS_SRC)/pem.c \
          $(TLS_SRC)/ticket_store.c $(TLS_SRC)/engine_pool.c
 
+UNAME_M := $(shell uname -m)
+
 CRY_C := $(CRY_SRC)/ed25519.c $(CRY_SRC)/sha512.c $(CRY_SRC)/sha256.c \
-         $(CRY_SRC)/sha256_shani.c $(CRY_SRC)/chacha20_sse2.c \
          $(CRY_SRC)/hkdf.c $(CRY_SRC)/hmac.c $(CRY_SRC)/x25519.c \
          $(CRY_SRC)/chacha20.c $(CRY_SRC)/chacha20_poly1305.c \
          $(CRY_SRC)/poly1305.c $(CRY_SRC)/util.c $(CRY_SRC)/pool.c \
          $(CRY_SRC)/pw_cpuid.c $(CRY_SRC)/ecdsa.c $(CRY_SRC)/p256.c \
          $(CRY_SRC)/rsa.c $(CRY_SRC)/aes.c $(CRY_SRC)/aes_gcm.c
 
+ifeq ($(filter x86_64 i386 i686,$(UNAME_M)),$(UNAME_M))
+CRY_C += $(CRY_SRC)/sha256_shani.c $(CRY_SRC)/chacha20_sse2.c
+endif
+ifeq ($(UNAME_M),aarch64)
+CRY_C += $(CRY_SRC)/sha256_armv8.c
+endif
+
 SRC := $(TLS_C) $(CRY_C)
 OBJ := $(patsubst %.c,obj/%.o,$(notdir $(SRC)))
 
 VPATH := $(TLS_SRC) $(CRY_SRC)
 
-.PHONY: all clean
+.PHONY: all clean test
 all: $(LIB_DIR)/libpwtls.a
 
 obj:
@@ -56,3 +64,6 @@ $(LIB_DIR)/libpwtls.a: $(OBJ)
 
 clean:
 	rm -rf obj $(LIB_DIR)/libpwtls.a
+
+test:
+	@:

@@ -249,7 +249,9 @@ static char **build_argv(const capsule_t *c, char *port_bufs[CAPSULE_LISTENERS_M
         const capsule_listener_t *l = &c->listeners[i];
         const char *proto = (l->proto == CAPSULE_PROTO_HTTP) ? "http"
                           : (l->proto == CAPSULE_PROTO_HTTPS_PASSTHRU) ? "https-passthrough"
-                          : "https-offload";
+                          : (l->proto == CAPSULE_PROTO_HTTPS_OFFLOAD) ? "https-offload"
+                          : (l->proto == CAPSULE_PROTO_TCP) ? "tcp"
+                          : "udp";
         char *buf = malloc(128);
         if (!buf) { free(argv); return NULL; }
         if (l->host[0])
@@ -265,23 +267,39 @@ static char **build_argv(const capsule_t *c, char *port_bufs[CAPSULE_LISTENERS_M
 }
 
 static char **build_envp(const capsule_t *c) {
-    static const int N = 6;
+    static const int N = 12;
     char **e = calloc((size_t)N + 1, sizeof *e);
     if (!e) return NULL;
     char *path = strdup("PATH=/usr/local/bin:/usr/bin:/bin");
     char *home = malloc(CAPSULE_PATH_MAX + 8);
     char *user = malloc(64), *logname = malloc(64), *shell = strdup("SHELL=/bin/sh");
     char *tz   = strdup("TZ=UTC");
-    if (!path || !home || !user || !logname || !shell || !tz) {
-        free(path); free(home); free(user); free(logname); free(shell); free(tz); free(e);
+    char *cpu = malloc(64), *mem = malloc(64), *storage = malloc(64);
+    char *needs = malloc(CAPSULE_NEEDS_MAX + 32);
+    char *quiesce = malloc(CAPSULE_PATH_MAX + 32);
+    char *resume = malloc(CAPSULE_PATH_MAX + 32);
+    if (!path || !home || !user || !logname || !shell || !tz ||
+        !cpu || !mem || !storage || !needs || !quiesce || !resume) {
+        free(path); free(home); free(user); free(logname); free(shell); free(tz);
+        free(cpu); free(mem); free(storage); free(needs); free(quiesce); free(resume);
+        free(e);
         return NULL;
     }
     snprintf(home,    CAPSULE_PATH_MAX + 8, "HOME=%s", c->wwwroot);
     snprintf(user,    64, "USER=cap-%u", c->uid);
     snprintf(logname, 64, "LOGNAME=cap-%u", c->uid);
+    snprintf(cpu,     64, "PICO_CPU_MILLIS=%u", c->cpu_millis);
+    snprintf(mem,     64, "PICO_MEMORY_BYTES=%llu",
+             (unsigned long long)(c->memory_bytes ? c->memory_bytes : CAPSULE_MEMORY_DEFAULT_BYTES));
+    snprintf(storage, 64, "PICO_STORAGE_BYTES=%llu", (unsigned long long)c->storage_bytes);
+    snprintf(needs,   CAPSULE_NEEDS_MAX + 32, "PICO_NEEDS=%s", c->needs);
+    snprintf(quiesce, CAPSULE_PATH_MAX + 32, "PICO_QUIESCE_HOOK=%s", c->quiesce_hook);
+    snprintf(resume,  CAPSULE_PATH_MAX + 32, "PICO_RESUME_HOOK=%s", c->resume_hook);
     int n = 0;
     e[n++] = path; e[n++] = home; e[n++] = user;
     e[n++] = logname; e[n++] = shell; e[n++] = tz;
+    e[n++] = cpu; e[n++] = mem; e[n++] = storage;
+    e[n++] = needs; e[n++] = quiesce; e[n++] = resume;
     e[n] = NULL;
     return e;
 }
@@ -338,7 +356,8 @@ static pid_t spawn_capsule(const capsule_t *c, char *err, size_t errcap) {
         rl.rlim_cur = rl.rlim_max = 0;            setrlimit(RLIMIT_CORE,  &rl);
         rl.rlim_cur = rl.rlim_max = 1024;          setrlimit(RLIMIT_NOFILE, &rl);
         rl.rlim_cur = rl.rlim_max = 64;            setrlimit(RLIMIT_NPROC,  &rl);
-        rl.rlim_cur = rl.rlim_max = 256ul<<20;     setrlimit(RLIMIT_AS,     &rl);
+        uint64_t mem_limit = c->memory_bytes ? c->memory_bytes : CAPSULE_MEMORY_DEFAULT_BYTES;
+        rl.rlim_cur = rl.rlim_max = (rlim_t)mem_limit; setrlimit(RLIMIT_AS,  &rl);
         rl.rlim_cur = rl.rlim_max = 1ul<<30;       setrlimit(RLIMIT_FSIZE,  &rl);
 
         /* PR_SET_NO_NEW_PRIVS before drop priv (R3). */

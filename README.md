@@ -4,8 +4,8 @@
 > no YAML, no third-party runtime dependencies. Just processes, UIDs,
 > and a write-ahead log.
 
-picocluster runs HTTP/HTTPS workloads ("capsules") on one Linux host
-behind a TLS-terminating reverse proxy. Each capsule is an isolated
+picocluster runs HTTP/HTTPS and generic TCP/UDP workloads ("capsules") on one Linux host
+behind a single proxy layer. Each capsule is an isolated
 Linux process running as its own numeric UID — not a container — with
 optional persistent storage backed by a single-file write-ahead log.
 
@@ -21,7 +21,7 @@ No etcd. Everything links statically.
 | Binary        | Role                                                                    |
 |---------------|-------------------------------------------------------------------------|
 | `picowald`    | UDP write-ahead-log daemon (cards & packs), backed by one host file. Also ships as `libpicowal.a`. |
-| `picoproxy`   | SNI/Host-aware L4 forwarder on `:80` / `:443`, with optional TLS 1.3 offload using `libpwtls.a`. |
+| `picoproxy`   | SNI/Host-aware HTTP/TLS forwarder, generic TCP/UDP edge proxy, and loopback-only control bridge, with optional TLS 1.3 offload using `libpwtls.a`. |
 | `picokube`    | Root supervisor + HTTP control plane on a Unix socket. Spawns capsules, watches their PIDs. |
 | `picoctl`     | Command-line client for the control plane (apply / get / delete / logs). |
 | `picocert`    | Pure-C Ed25519 X.509 generator. Produces `server.crt` + PKCS#8 v1 `server.key` + `internal.spki` for pinning. |
@@ -66,6 +66,80 @@ fields:  image, listen_port, picowal_volume, env, replicas, ...
 and reconciles processes to match. Card size matches the host filesystem
 sector size by default (typically 4 KiB on Linux ext4/xfs) so each
 record is a single sector write — atomic and crash-safe.
+
+---
+
+## Swarmhost-style capsule metadata
+
+Capsule cards remain the source of truth, but they can now carry a small
+Swarmhost-style manifest tail for resource hints, lifecycle hooks, and
+non-HTTP ingress. Existing v1 cards continue to decode because the new
+fields are appended as optional extensions.
+
+```sh
+bin/picoctl --sock /run/picokube.sock capsules apply alpha \
+  --uid 12000 --gid 12000 \
+  --www /srv/alpha/www \
+  --exec /srv/alpha/bin/alpha \
+  --memory-bytes 268435456 \
+  --cpu-millis 500 \
+  --storage-bytes 1073741824 \
+  --needs "gpu,2.5gbe" \
+  --quiesce-hook /srv/alpha/bin/quiesce \
+  --resume-hook /srv/alpha/bin/resume \
+  --port http:18080:alpha.example.com \
+  --port tcp:15432:127.0.0.1:5432 \
+  --port udp:19000:127.0.0.1:9000
+```
+
+`memory_bytes` is enforced with `RLIMIT_AS` when the capsule is spawned.
+`cpu_millis`, `storage_bytes`, `needs`, `quiesce_hook`, and `resume_hook`
+are recorded in the card and exported to the process environment for
+placement/failover tooling; they are intentionally metadata in this slice.
+
+For TCP/UDP listeners, the grammar is `proto:target_port:bind_host:bind_port`.
+The proxy listens on `bind_host:bind_port` and forwards to the capsule's
+loopback `target_port`.
+
+---
+
+## Proxy-only external edge
+
+`picoproxy` is the only component that needs to listen outside the host. In
+addition to HTTP/TLS, it can expose raw TCP/UDP routes declared in capsule
+cards:
+
+```sh
+bin/picoproxy --data /var/lib/picocluster/state.db \
+  --http 80 \
+  --tls-offload 443 --certs-dir /etc/picocluster/tls \
+  --tcp 127.0.0.1:5432 \
+  --udp 127.0.0.1:9000
+```
+
+> ⚠️ **UDP forwarding is single-flight per packet** in v1: the
+> listener `socket()`s a fresh upstream socket per inbound datagram,
+> waits up to 250 ms for one reply, then closes it. Concurrent UDP
+> flows can interfere and replies are dropped if the upstream takes
+> longer than 250 ms. Use it for tiny request/response protocols
+> (DNS-style) only. A proper per-flow socket map is a planned
+> follow-up.
+
+The control plane can also be reached through the proxy, but the bridge is
+loopback-only until an authenticated remote control scheme exists:
+
+```sh
+bin/picoproxy --data /var/lib/picocluster/state.db \
+  --control 127.0.0.1:17070=/run/picokube.sock
+
+bin/picoctl --url http://127.0.0.1:17070 capsules list
+```
+
+> ⚠️ **The control bridge has no authentication.** Any local
+> process that can reach `127.0.0.1:17070` gets full capsule-control
+> rights. Restrict access at the host firewall (or skip the bridge
+> entirely and use `--sock` directly). `picoproxy` emits a warning
+> log line at startup as a reminder.
 
 ---
 
