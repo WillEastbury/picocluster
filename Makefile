@@ -4,7 +4,7 @@
 #   bin/picowald         (Linux picowal daemon)
 #   bin/picoproxy        (SNI/Host + TLS offload proxy)
 #   bin/picohost         (supervisor + control plane)
-#   bin/picopod          (store-only zip rootfs runner)
+#   bin/picopod          (store-only zip rootfs runner, built from ../picopod)
 #   bin/picoctl          (CLI)
 #   lib/libpicowal.a     (in-process picowal for picohost + picoweb api hook)
 #
@@ -16,12 +16,13 @@ DESTDIR    ?=
 
 BIN_DIR    := $(CURDIR)/bin
 LIB_DIR    := $(CURDIR)/lib
+PICOPOD_DIR ?= $(CURDIR)/../picopod
 
-COMPONENTS := picowald picoproxy picohost picoctl picocert picopod pwtls
+COMPONENTS := picowald picoproxy picohost picoctl picocert pwtls
 
-.PHONY: all clean test install $(COMPONENTS) dirs lib
+.PHONY: all clean test install $(COMPONENTS) picopod dirs lib
 
-all: dirs lib $(COMPONENTS)
+all: dirs lib $(COMPONENTS) picopod
 
 dirs:
 	@mkdir -p $(BIN_DIR) $(LIB_DIR)
@@ -48,13 +49,20 @@ picocert: dirs
 	$(MAKE) -C picocert BIN_DIR=$(BIN_DIR)
 
 picopod: dirs
-	$(MAKE) -C picopod BIN_DIR=$(BIN_DIR)
+	@if [ ! -d "$(PICOPOD_DIR)" ]; then \
+		echo "missing picopod sibling repo: $(PICOPOD_DIR)"; \
+		echo "clone https://github.com/WillEastbury/picopod.git next to picocluster"; \
+		exit 1; \
+	fi
+	$(MAKE) -C $(PICOPOD_DIR) BIN_DIR=$(BIN_DIR)
 
 test:
 	@for c in $(COMPONENTS); do $(MAKE) -C $$c test || exit 1; done
+	$(MAKE) -C $(PICOPOD_DIR) test
 
 clean:
 	@for c in $(COMPONENTS); do $(MAKE) -C $$c clean; done
+	@if [ -d "$(PICOPOD_DIR)" ]; then $(MAKE) -C $(PICOPOD_DIR) clean BIN_DIR=$(BIN_DIR); fi
 	rm -rf $(BIN_DIR) $(LIB_DIR)
 
 install: all

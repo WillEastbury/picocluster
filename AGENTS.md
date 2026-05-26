@@ -11,7 +11,6 @@ picocluster/
 ├── picowald/      # UDP WAL daemon + libpicowal.a
 ├── picoproxy/     # SNI/Host TCP forwarder + TLS offload
 ├── picohost/      # Root supervisor + HTTP control plane (Unix socket)
-├── picopod/       # Store-only ZIP rootfs runner (narrow namespace exception)
 ├── picoctl/       # CLI client
 ├── picocert/      # Pure-C Ed25519 X.509 generator
 ├── pwtls/         # Builds lib/libpwtls.a from ../metalserver crypto + tls
@@ -24,10 +23,10 @@ picocluster/
 └── README.md
 ```
 
-Each component has its own `Makefile` and `src/` directory. The
-top-level `Makefile` orchestrates them and also builds the
-`picoweb` capsule binary from the sibling `../metalserver`
-checkout.
+Each in-repo component has its own `Makefile` and `src/` directory. The
+top-level `Makefile` orchestrates them, builds the `picoweb` capsule
+binary from the sibling `../metalserver` checkout, and builds
+`bin/picopod` from the sibling `../picopod` checkout.
 
 ## Non-negotiables
 
@@ -86,10 +85,10 @@ When metalserver headers change, also rebuild `libpwtls.a`:
 make -C pwtls clean && make -C pwtls
 ```
 
-To rebuild just the scratch-rootfs runner:
+To rebuild just the scratch-rootfs runner from the sibling repo:
 
 ```sh
-make -C picopod
+make -C ../picopod BIN_DIR=$PWD/bin
 ```
 
 ### Running a single e2e
@@ -113,6 +112,8 @@ to `pkill -f bin/picoproxy` etc.
   multi-line bash, write a script to disk first and then
   `wsl bash /path/to/script`.
 - The sibling `../metalserver` checkout is required for builds.
+- The sibling `../picopod` checkout is required for `make all`,
+  `make test`, and picopod-backed capsules.
 
 ## Coding style
 
@@ -176,7 +177,7 @@ consumer added `crypto/` to its include path.
 | Change TLS handshake behaviour             | `../metalserver/userspace/tls/`     |
 | Add a `picoctl` subcommand                 | `picoctl/src/`                      |
 | Change capsule spawn / hardening           | `picohost/src/supervisor.c`         |
-| Change zip-rootfs namespace execution       | `picopod/src/main.c`                |
+| Change zip-rootfs namespace execution       | `../picopod/src/main.c`             |
 | Change cert format                         | `picocert/src/picocert.c`           |
 | Add a new e2e test                         | `tests/e2e_*.sh`                    |
 

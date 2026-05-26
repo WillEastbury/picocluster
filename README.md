@@ -23,7 +23,7 @@ No etcd. Everything links statically.
 | `picowald`    | UDP write-ahead-log daemon (cards & packs), backed by one host file. Also ships as `libpicowal.a`. |
 | `picoproxy`   | SNI/Host-aware HTTP/TLS forwarder, generic TCP/UDP edge proxy, and loopback-only control bridge, with optional TLS 1.3 offload using `libpwtls.a`. |
 | `picohost`    | Root supervisor + HTTP control plane on a Unix socket. Spawns capsules, watches their PIDs. |
-| `picopod`     | Tiny store-only ZIP rootfs runner for scratch-style capsules (`unshare` + `pivot_root` + `execve`). |
+| `picopod`     | Tiny store-only ZIP rootfs runner for scratch-style capsules (`unshare` + `pivot_root` + `execve`), built from the sibling [`../picopod`](https://github.com/WillEastbury/picopod) repo. |
 | `picoctl`     | Command-line client for the control plane (apply / get / delete / logs). |
 | `picocert`    | Pure-C Ed25519 X.509 generator. Produces `server.crt` + PKCS#8 v1 `server.key` + `internal.spki` for pinning. |
 | `libpicowal.a`| In-process picowal client/server for embedding.                        |
@@ -116,6 +116,11 @@ loopback `target_port`.
 actually needs: unpack a **store-only ZIP** into a rootfs directory and
 run one absolute executable from that rootfs. The bundle is already built;
 there is no build stage, no image pull, no layers, and no OCI metadata.
+
+The implementation lives in its own repo:
+[`WillEastbury/picopod`](https://github.com/WillEastbury/picopod).
+Keep it checked out next to picocluster as `../picopod`; the top-level
+picocluster `Makefile` builds that sibling into `bin/picopod`.
 
 ```sh
 # Create a store-only zip (compression is intentionally unsupported).
@@ -242,6 +247,7 @@ sibling directory (`../metalserver`).
 
 ```sh
 git clone https://github.com/WillEastbury/picoweb.git ../metalserver
+git clone https://github.com/WillEastbury/picopod.git ../picopod
 git clone https://github.com/WillEastbury/picocluster.git
 cd picocluster
 make             # builds bin/{picowald,picoproxy,picohost,picoctl,picocert,picopod}
