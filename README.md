@@ -117,6 +117,14 @@ bin/picoproxy --data /var/lib/picocluster/state.db \
   --udp 127.0.0.1:9000
 ```
 
+> ⚠️ **UDP forwarding is single-flight per packet** in v1: the
+> listener `socket()`s a fresh upstream socket per inbound datagram,
+> waits up to 250 ms for one reply, then closes it. Concurrent UDP
+> flows can interfere and replies are dropped if the upstream takes
+> longer than 250 ms. Use it for tiny request/response protocols
+> (DNS-style) only. A proper per-flow socket map is a planned
+> follow-up.
+
 The control plane can also be reached through the proxy, but the bridge is
 loopback-only until an authenticated remote control scheme exists:
 
@@ -126,6 +134,12 @@ bin/picoproxy --data /var/lib/picocluster/state.db \
 
 bin/picoctl --url http://127.0.0.1:17070 capsules list
 ```
+
+> ⚠️ **The control bridge has no authentication.** Any local
+> process that can reach `127.0.0.1:17070` gets full capsule-control
+> rights. Restrict access at the host firewall (or skip the bridge
+> entirely and use `--sock` directly). `picoproxy` emits a warning
+> log line at startup as a reminder.
 
 ---
 

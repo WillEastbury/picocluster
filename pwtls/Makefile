@@ -26,7 +26,7 @@ CRY_C := $(CRY_SRC)/ed25519.c $(CRY_SRC)/sha512.c $(CRY_SRC)/sha256.c \
          $(CRY_SRC)/hkdf.c $(CRY_SRC)/hmac.c $(CRY_SRC)/x25519.c \
          $(CRY_SRC)/chacha20.c $(CRY_SRC)/chacha20_poly1305.c \
          $(CRY_SRC)/poly1305.c $(CRY_SRC)/util.c $(CRY_SRC)/pool.c \
-         $(CRY_SRC)/cpuid.c $(CRY_SRC)/ecdsa.c $(CRY_SRC)/p256.c \
+         $(CRY_SRC)/pw_cpuid.c $(CRY_SRC)/ecdsa.c $(CRY_SRC)/p256.c \
          $(CRY_SRC)/rsa.c $(CRY_SRC)/aes.c $(CRY_SRC)/aes_gcm.c
 
 ifeq ($(filter x86_64 i386 i686,$(UNAME_M)),$(UNAME_M))

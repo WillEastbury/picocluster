@@ -193,6 +193,12 @@ static void table_swap(route_table_t *fresh) {
     table_release(old);
 }
 
+/* NB: the 4th arg's numeric values intentionally match the legacy
+ * 0=http / 1=tls-passthrough / 2=tls-offload mapping. Callers now
+ * pass `w.kind` which is one of the PX_* constants — only PX_HTTP=0,
+ * PX_TLS=1, PX_TLS_OFFLOAD=2 reach this function (PX_TCP/PX_UDP are
+ * handled by route_lookup_l4, PX_CONTROL doesn't route at all). Keep
+ * the PX_HTTP/TLS/TLS_OFFLOAD numeric values stable or this breaks. */
 static const route_t *route_lookup(const route_table_t *t,
                                    const char *host, uint16_t port, int tls)
 {
@@ -519,6 +525,11 @@ static void *accept_thread(void *arg) {
     if (s < 0) { logmsg("socket: %s", strerror(errno)); return NULL; }
     if (listen(s, 128) < 0) { logmsg("listen :%u: %s", L->port, strerror(errno)); close(s); return NULL; }
     logmsg("listening %s:%u kind=%d", L->bind_host[0] ? L->bind_host : "0.0.0.0", L->port, L->kind);
+    if (L->kind == PX_CONTROL) {
+        logmsg("WARNING: control bridge on %s:%u has NO authentication — "
+               "any local process can drive picokube. Restrict at host firewall.",
+               L->bind_host, L->port);
+    }
 
     while (!g_stop) {
         struct pollfd pfd = { .fd = s, .events = POLLIN };
