@@ -1,7 +1,7 @@
 # picocluster
 
-> A tiny, Kubernetes-shaped single-node cluster for Linux. No containers,
-> no YAML, no third-party runtime dependencies. Just processes, UIDs,
+> A tiny, Kubernetes-shaped single-node cluster for Linux. No heavyweight
+> containers, no YAML, no third-party runtime dependencies. Just processes, UIDs,
 > and a write-ahead log.
 
 picocluster runs HTTP/HTTPS and generic TCP/UDP workloads ("capsules") on one Linux host
@@ -23,6 +23,7 @@ No etcd. Everything links statically.
 | `picowald`    | UDP write-ahead-log daemon (cards & packs), backed by one host file. Also ships as `libpicowal.a`. |
 | `picoproxy`   | SNI/Host-aware HTTP/TLS forwarder, generic TCP/UDP edge proxy, and loopback-only control bridge, with optional TLS 1.3 offload using `libpwtls.a`. |
 | `picohost`    | Root supervisor + HTTP control plane on a Unix socket. Spawns capsules, watches their PIDs. |
+| `picopod`     | Tiny store-only ZIP rootfs runner for scratch-style capsules (`unshare` + `pivot_root` + `execve`). |
 | `picoctl`     | Command-line client for the control plane (apply / get / delete / logs). |
 | `picocert`    | Pure-C Ed25519 X.509 generator. Produces `server.crt` + PKCS#8 v1 `server.key` + `internal.spki` for pinning. |
 | `libpicowal.a`| In-process picowal client/server for embedding.                        |
@@ -45,8 +46,14 @@ It is:
 - `setrlimit` / `PR_SET_NO_NEW_PRIVS` / `setresuid` / own process-group
   hardening applied before `execve`.
 
-No namespaces, no cgroups, no overlay filesystems, no image registry.
-A capsule is exactly what `ps` shows: a process tree owned by a UID.
+By default there are no namespaces, no cgroups, no overlay filesystems,
+and no image registry. A capsule is exactly what `ps` shows: a process
+tree owned by a UID.
+
+If you need a scratch-style root filesystem, `picopod` is the narrow
+exception: it runs one process from a prebuilt store-only ZIP bundle in
+user/pid/mount/uts/ipc namespaces. There is still no OCI image model,
+registry, layered filesystem, Containerfile build, or external runtime.
 
 ---
 
@@ -100,6 +107,44 @@ placement/failover tooling; they are intentionally metadata in this slice.
 For TCP/UDP listeners, the grammar is `proto:target_port:bind_host:bind_port`.
 The proxy listens on `bind_host:bind_port` and forwards to the capsule's
 loopback `target_port`.
+
+---
+
+## picopod zip-rootfs capsules
+
+`picopod` is the pico-style subset of podman/runc that picocluster
+actually needs: unpack a **store-only ZIP** into a rootfs directory and
+run one absolute executable from that rootfs. The bundle is already built;
+there is no build stage, no image pull, no layers, and no OCI metadata.
+
+```sh
+# Create a store-only zip (compression is intentionally unsupported).
+(cd rootfs && zip -0 -r ../app.zip .)
+
+bin/picoctl --sock /run/picohost.sock capsules apply worker \
+  --uid 12000 --gid 12000 \
+  --www / \
+  --exec /app/worker \
+  --bundle /srv/bundles/worker.zip \
+  --rootfs /var/lib/picocluster/rootfs/worker \
+  --port http:18080:worker.example.com
+```
+
+On reconcile, `picohost` calls `picopod unpack --zip ... --rootfs ...`
+if the rootfs is not already marked as current for that bundle, then
+spawns `picopod run --rootfs ... -- /app/worker ...`. `picopod run`
+fails closed if user, pid, mount, uts or ipc namespaces are unavailable.
+
+Current v1 limitations:
+
+- ZIP entries must be **stored** (`zip -0`), not deflated. This avoids a
+  bundled inflate implementation and keeps runtime dependencies at zero.
+- Updating an already-populated rootfs with a different bundle fails
+  safely; remove or rotate the rootfs directory first.
+- No network namespace: the process listens on loopback and `picoproxy`
+  remains the ingress layer.
+- No `/dev` population beyond inherited stdio; scratch binaries should be
+  static and self-contained.
 
 ---
 
@@ -199,7 +244,7 @@ sibling directory (`../metalserver`).
 git clone https://github.com/WillEastbury/picoweb.git ../metalserver
 git clone https://github.com/WillEastbury/picocluster.git
 cd picocluster
-make             # builds bin/{picowald,picoproxy,picohost,picoctl,picocert}
+make             # builds bin/{picowald,picoproxy,picohost,picoctl,picocert,picopod}
                  # and lib/{libpicowal.a,libpwtls.a}
 make test        # runs all six e2e suites
 sudo make install PREFIX=/usr/local

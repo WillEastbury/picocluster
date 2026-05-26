@@ -50,6 +50,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <grp.h>
+#include <limits.h>
 
 #include "picowald.h"
 #include "picohost.h"
@@ -77,6 +78,7 @@ typedef struct {
     uint64_t     generation;          /* bumped on every desired change   */
     uint64_t     card_hash;           /* hash of last encoded card bytes  */
     pid_t        pid;                 /* 0 unless RUNNING or TERMINATING  */
+    pid_t        pgid;                /* process group for descendant cleanup */
     char         name[CAPSULE_NAME_MAX + 1];
     uint64_t     start_ms;            /* CLOCK_MONOTONIC                  */
     uint64_t     backoff_until_ms;
@@ -144,20 +146,41 @@ static proc_slot_t *slot_alloc(void) {
 
 static int validate_runtime(const capsule_t *c, char *err, size_t errcap) {
     struct stat st;
-    if (stat(c->exec, &st) != 0) {
-        snprintf(err, errcap, "exec %s: %s", c->exec, strerror(errno)); return -1;
+    if (c->rootfs[0]) {
+        if (c->bundle_zip[0]) {
+            if (stat(c->bundle_zip, &st) != 0 || !S_ISREG(st.st_mode)) {
+                snprintf(err, errcap, "bundle %s: missing/not file", c->bundle_zip); return -1;
+            }
+            char parent[CAPSULE_PATH_MAX + 1];
+            snprintf(parent, sizeof parent, "%s", c->rootfs);
+            char *slash = strrchr(parent, '/');
+            if (slash && slash != parent) {
+                *slash = '\0';
+                if (stat(parent, &st) != 0 || !S_ISDIR(st.st_mode)) {
+                    snprintf(err, errcap, "rootfs parent %s: missing", parent); return -1;
+                }
+            }
+        } else if (stat(c->rootfs, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            snprintf(err, errcap, "rootfs %s: missing/not dir", c->rootfs); return -1;
+        }
+    } else {
+        if (stat(c->exec, &st) != 0) {
+            snprintf(err, errcap, "exec %s: %s", c->exec, strerror(errno)); return -1;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            snprintf(err, errcap, "exec %s: not a regular file", c->exec); return -1;
+        }
+        if (access(c->exec, X_OK) != 0) {
+            snprintf(err, errcap, "exec %s: not executable", c->exec); return -1;
+        }
     }
-    if (!S_ISREG(st.st_mode)) {
-        snprintf(err, errcap, "exec %s: not a regular file", c->exec); return -1;
-    }
-    if (access(c->exec, X_OK) != 0) {
-        snprintf(err, errcap, "exec %s: not executable", c->exec); return -1;
-    }
-    if (stat(c->wwwroot, &st) != 0) {
-        snprintf(err, errcap, "wwwroot %s: %s", c->wwwroot, strerror(errno)); return -1;
-    }
-    if (!S_ISDIR(st.st_mode)) {
-        snprintf(err, errcap, "wwwroot %s: not a directory", c->wwwroot); return -1;
+    if (!c->rootfs[0]) {
+        if (stat(c->wwwroot, &st) != 0) {
+            snprintf(err, errcap, "wwwroot %s: %s", c->wwwroot, strerror(errno)); return -1;
+        }
+        if (!S_ISDIR(st.st_mode)) {
+            snprintf(err, errcap, "wwwroot %s: not a directory", c->wwwroot); return -1;
+        }
     }
     if (c->volume[0]) {
         /* Volume need not exist (capsule may create it), but its parent
@@ -230,14 +253,77 @@ static void close_extra_fds(int keep_log_fd, int keep_err_fd) {
     closedir(d);
 }
 
+static int resolve_picopod_path(char *out, size_t cap) {
+    const char *env = getenv("PICOHOST_PICOPOD");
+    if (env && env[0]) {
+        if (env[0] != '/' || strlen(env) >= cap) return -1;
+        strcpy(out, env);
+        return access(out, X_OK) == 0 ? 0 : -1;
+    }
+
+    char exe[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n <= 0 || (size_t)n >= sizeof exe) return -1;
+    exe[n] = '\0';
+    char *slash = strrchr(exe, '/');
+    if (!slash) return -1;
+    *slash = '\0';
+    if (snprintf(out, cap, "%s/picopod", exe) >= (int)cap) return -1;
+    return access(out, X_OK) == 0 ? 0 : -1;
+}
+
+static int wait_child(pid_t pid) {
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
+}
+
+static int ensure_rootfs_unpacked(const capsule_t *c, char *err, size_t errcap) {
+    if (!c->bundle_zip[0]) return 0;
+    char picopod[PATH_MAX];
+    if (resolve_picopod_path(picopod, sizeof picopod) != 0) {
+        snprintf(err, errcap, "resolve picopod: %s", strerror(errno));
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        snprintf(err, errcap, "fork picopod unpack: %s", strerror(errno));
+        return -1;
+    }
+    if (pid == 0) {
+        execl(picopod, picopod, "unpack", "--zip", c->bundle_zip,
+              "--rootfs", c->rootfs, (char *)NULL);
+        _exit(127);
+    }
+    if (wait_child(pid) != 0) {
+        snprintf(err, errcap, "picopod unpack failed");
+        return -1;
+    }
+    return 0;
+}
+
 /* Build argv. Returns NULL-terminated array; caller frees the array
  * but not the strings (which point into static buffers we accept as
  * leaking into the child since exec replaces the address space). */
-static char **build_argv(const capsule_t *c, char *port_bufs[CAPSULE_LISTENERS_MAX]) {
+static char **build_argv(const capsule_t *c, const char *picopod,
+                         char *port_bufs[CAPSULE_LISTENERS_MAX]) {
     static const int FIXED_MAX = 32;
     char **argv = calloc((size_t)(FIXED_MAX + 2 * CAPSULE_LISTENERS_MAX), sizeof *argv);
     if (!argv) return NULL;
     int n = 0;
+    if (c->rootfs[0]) {
+        argv[n++] = (char *)picopod;
+        argv[n++] = (char *)"run";
+        argv[n++] = (char *)"--rootfs";
+        argv[n++] = (char *)c->rootfs;
+        argv[n++] = (char *)"--workdir";
+        argv[n++] = (char *)c->wwwroot;
+        argv[n++] = (char *)"--name";
+        argv[n++] = (char *)c->name;
+        argv[n++] = (char *)"--";
+    }
     argv[n++] = (char *)c->exec;
     argv[n++] = (char *)"--www";
     argv[n++] = (char *)c->wwwroot;
@@ -310,6 +396,14 @@ static pid_t spawn_capsule(const capsule_t *c, char *err, size_t errcap) {
         snprintf(err, errcap, "%s", vbuf);
         return -1;
     }
+    if (ensure_rootfs_unpacked(c, err, errcap) != 0) {
+        return -1;
+    }
+    char picopod_path[PATH_MAX] = {0};
+    if (c->rootfs[0] && resolve_picopod_path(picopod_path, sizeof picopod_path) != 0) {
+        snprintf(err, errcap, "resolve picopod: %s", strerror(errno));
+        return -1;
+    }
 
     int log_fd = open_log_for(c);
     if (log_fd < 0) {
@@ -374,7 +468,7 @@ static pid_t spawn_capsule(const capsule_t *c, char *err, size_t errcap) {
             if (errno != EPERM) child_die(efd, "setresuid", errno);
         }
 
-        if (chdir(c->wwwroot) != 0)
+        if (!c->rootfs[0] && chdir(c->wwwroot) != 0)
             child_die(efd, "chdir", errno);
 
         /* Close anything else we still have (the error pipe stays
@@ -383,11 +477,11 @@ static pid_t spawn_capsule(const capsule_t *c, char *err, size_t errcap) {
         close_extra_fds(-1, efd);
 
         char *port_bufs[CAPSULE_LISTENERS_MAX] = {0};
-        char **argv = build_argv(c, port_bufs);
+        char **argv = build_argv(c, picopod_path, port_bufs);
         char **envp = build_envp(c);
         if (!argv || !envp) child_die(efd, "argv_envp", ENOMEM);
 
-        execve(c->exec, argv, envp);
+        execve(c->rootfs[0] ? picopod_path : c->exec, argv, envp);
         child_die(efd, "execve", errno);
     }
 
@@ -423,17 +517,19 @@ static pid_t spawn_capsule(const capsule_t *c, char *err, size_t errcap) {
 /* ------------------------------------------------------------------ */
 
 static void slot_send_term(proc_slot_t *s) {
-    if (s->pid <= 0) return;
+    pid_t target = s->pgid > 0 ? s->pgid : s->pid;
+    if (target <= 0) return;
     /* setsid() in the child made pid the pgid leader, so a negative
      * pid signals the whole group (R11). */
-    (void)kill(-s->pid, SIGTERM);
+    (void)kill(-target, SIGTERM);
     s->state = SLOT_TERMINATING;
     s->terminate_deadline_ms = now_ms() + TERM_GRACE_MS;
 }
 
 static void slot_force_kill(proc_slot_t *s) {
-    if (s->pid <= 0) return;
-    (void)kill(-s->pid, SIGKILL);
+    pid_t target = s->pgid > 0 ? s->pgid : s->pid;
+    if (target <= 0) return;
+    (void)kill(-target, SIGKILL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -441,6 +537,9 @@ static void slot_force_kill(proc_slot_t *s) {
 /* ------------------------------------------------------------------ */
 
 static void note_exit(proc_slot_t *s, int wstatus) {
+    if (s->pgid > 0) {
+        (void)kill(-s->pgid, SIGKILL);
+    }
     s->last_exit_ms = now_ms();
     s->last_exit_status = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus)
                        : (WIFSIGNALED(wstatus) ? -WTERMSIG(wstatus) : -1);
@@ -457,6 +556,7 @@ static void note_exit(proc_slot_t *s, int wstatus) {
     if (backoff > BACKOFF_MAX_MS) backoff = BACKOFF_MAX_MS;
     s->backoff_until_ms = s->last_exit_ms + backoff;
 
+    s->pid = 0;
     s->pid = 0;
     s->state = SLOT_BACKING_OFF;
     s->start_ms = 0;
@@ -564,6 +664,7 @@ static void reconcile(void) {
                 continue;
             }
             s->pid = pid;
+            s->pgid = pid;
             s->state = SLOT_RUNNING;
             s->start_ms = now;
             fprintf(stderr, "picohost: spawned %s pid=%d\n", c.name, (int)pid);
@@ -579,6 +680,7 @@ static void reconcile(void) {
         else if (s->state == SLOT_TERMINATING) {
             if (now >= s->terminate_deadline_ms) slot_force_kill(s);
         } else {
+            if (s->pgid > 0) (void)kill(-s->pgid, SIGKILL);
             /* BACKING_OFF + card gone -> free slot. */
             fprintf(stderr, "picohost: forgetting %s (card removed)\n", s->name);
             memset(s, 0, sizeof *s);

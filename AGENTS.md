@@ -11,6 +11,7 @@ picocluster/
 ├── picowald/      # UDP WAL daemon + libpicowal.a
 ├── picoproxy/     # SNI/Host TCP forwarder + TLS offload
 ├── picohost/      # Root supervisor + HTTP control plane (Unix socket)
+├── picopod/       # Store-only ZIP rootfs runner (narrow namespace exception)
 ├── picoctl/       # CLI client
 ├── picocert/      # Pure-C Ed25519 X.509 generator
 ├── pwtls/         # Builds lib/libpwtls.a from ../metalserver crypto + tls
@@ -40,9 +41,13 @@ change reverted.
    `openssl`, `nc`, `curl` may appear in **tests** as external
    clients — never in production binaries.
 
-2. **No containers.** A capsule is a Linux process running under a
-   dedicated UID. No namespaces, no cgroups, no overlayfs, no image
-   pulls. If a change starts to look like it needs `runc`, stop.
+2. **No heavyweight containers.** A normal capsule is a Linux process
+   running under a dedicated UID. No Docker, no podman, no runc, no
+   containerd, no OCI image pulls, no overlayfs, no CNI. The only
+   allowed namespace exception is `picopod`: one process, one prebuilt
+   store-only ZIP rootfs, user/pid/mount/uts/ipc namespaces, then
+   `pivot_root` + `execve`. Do not expand this into pods, layers,
+   registries, Containerfiles, or multi-process orchestration.
 
 3. **No YAML.** Capsule definitions, routes, secrets — everything
    persistent — is a **card in a deck inside picowald**. The cluster
@@ -79,6 +84,12 @@ When metalserver headers change, also rebuild `libpwtls.a`:
 
 ```sh
 make -C pwtls clean && make -C pwtls
+```
+
+To rebuild just the scratch-rootfs runner:
+
+```sh
+make -C picopod
 ```
 
 ### Running a single e2e
@@ -164,7 +175,8 @@ consumer added `crypto/` to its include path.
 | Change SNI routing                         | `picoproxy/src/main.c` route_lookup |
 | Change TLS handshake behaviour             | `../metalserver/userspace/tls/`     |
 | Add a `picoctl` subcommand                 | `picoctl/src/`                      |
-| Change capsule spawn / hardening           | `picohost/src/spawn.c`              |
+| Change capsule spawn / hardening           | `picohost/src/supervisor.c`         |
+| Change zip-rootfs namespace execution       | `picopod/src/main.c`                |
 | Change cert format                         | `picocert/src/picocert.c`           |
 | Add a new e2e test                         | `tests/e2e_*.sh`                    |
 

@@ -114,6 +114,9 @@ const char *capsule_validate(const capsule_t *c) {
     if (!valid_abs_path_or_empty(c->wwwroot, false))   return "bad wwwroot";
     if (!valid_abs_path_or_empty(c->exec,    false))   return "bad exec";
     if (!valid_abs_path_or_empty(c->volume,  true))    return "bad volume";
+    if (!valid_abs_path_or_empty(c->bundle_zip, true)) return "bad bundle";
+    if (!valid_abs_path_or_empty(c->rootfs, true))     return "bad rootfs";
+    if (c->bundle_zip[0] && !c->rootfs[0])             return "bundle needs rootfs";
     if (!valid_needs(c->needs))                        return "bad needs";
     if (!valid_abs_path_or_empty(c->quiesce_hook, true)) return "bad quiesce hook";
     if (!valid_abs_path_or_empty(c->resume_hook,  true)) return "bad resume hook";
@@ -183,7 +186,8 @@ int capsule_encode(const capsule_t *c, uint8_t *buf, size_t cap, size_t *out_len
     }
 
     bool has_ext = c->cpu_millis || c->memory_bytes || c->storage_bytes ||
-                   c->needs[0] || c->quiesce_hook[0] || c->resume_hook[0];
+                   c->needs[0] || c->quiesce_hook[0] || c->resume_hook[0] ||
+                   c->bundle_zip[0] || c->rootfs[0];
     for (uint8_t i = 0; i < c->num_listeners; i++) {
         if (c->listeners[i].bind_port && c->listeners[i].bind_port != c->listeners[i].port)
             has_ext = true;
@@ -205,6 +209,8 @@ int capsule_encode(const capsule_t *c, uint8_t *buf, size_t cap, size_t *out_len
         if (put_tlv_str(buf, cap, &off, 4, c->needs) != 0) return -1;
         if (put_tlv_str(buf, cap, &off, 5, c->quiesce_hook) != 0) return -1;
         if (put_tlv_str(buf, cap, &off, 6, c->resume_hook) != 0) return -1;
+        if (put_tlv_str(buf, cap, &off, 7, c->bundle_zip) != 0) return -1;
+        if (put_tlv_str(buf, cap, &off, 8, c->rootfs) != 0) return -1;
         for (uint8_t i = 0; i < c->num_listeners; i++) {
             const capsule_listener_t *l = &c->listeners[i];
             if (l->bind_port && l->bind_port != l->port) {
@@ -241,7 +247,8 @@ int capsule_decode(const uint8_t *buf, size_t len, capsule_t *out) {
     size_t off = 0;
     if (le_rd16(buf) != CAPSULE_MAGIC) return -1;
     off += 2;
-    if (buf[off++] != CAPSULE_VERSION) return -1;
+    uint8_t version = buf[off++];
+    if (version < CAPSULE_VERSION_MIN || version > CAPSULE_VERSION) return -1;
 
     memset(out, 0, sizeof *out);
     out->flags = buf[off++];
@@ -293,6 +300,12 @@ int capsule_decode(const uint8_t *buf, size_t len, capsule_t *out) {
                 break;
             case 6:
                 memcpy(out->resume_hook, v, tl); out->resume_hook[tl] = '\0';
+                break;
+            case 7:
+                memcpy(out->bundle_zip, v, tl); out->bundle_zip[tl] = '\0';
+                break;
+            case 8:
+                memcpy(out->rootfs, v, tl); out->rootfs[tl] = '\0';
                 break;
             case 32:
                 if (tl == 3 && v[0] < out->num_listeners)

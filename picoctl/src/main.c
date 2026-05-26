@@ -10,6 +10,7 @@
  *       --uid N --gid N --www PATH --exec PATH [--volume PATH]
  *       [--disabled] [--memory-bytes N] [--cpu-millis N]
  *       [--storage-bytes N] [--needs LIST]
+ *       [--bundle ZIP --rootfs DIR]
  *       [--quiesce-hook PATH] [--resume-hook PATH]
  *       [--port PROTO:PORT[:HOST[:BIND_PORT]]]...
  *     where PROTO is http|https-passthrough|https-offload|tcp|udp.
@@ -259,6 +260,8 @@ static int cmd_apply(const char *endpoint, int use_url, int argc, char **argv) {
         {"needs",         required_argument, 0, 1003},
         {"quiesce-hook",  required_argument, 0, 1004},
         {"resume-hook",   required_argument, 0, 1005},
+        {"bundle",        required_argument, 0, 1006},
+        {"rootfs",        required_argument, 0, 1007},
         {0,0,0,0},
     };
 
@@ -307,6 +310,12 @@ static int cmd_apply(const char *endpoint, int use_url, int argc, char **argv) {
         case 1005:
             if (strlen(optarg) > CAPSULE_PATH_MAX) { fprintf(stderr, "resume hook too long\n"); free(new_argv); return 2; }
             strcpy(c.resume_hook, optarg); break;
+        case 1006:
+            if (strlen(optarg) > CAPSULE_PATH_MAX) { fprintf(stderr, "bundle too long\n"); free(new_argv); return 2; }
+            strcpy(c.bundle_zip, optarg); break;
+        case 1007:
+            if (strlen(optarg) > CAPSULE_PATH_MAX) { fprintf(stderr, "rootfs too long\n"); free(new_argv); return 2; }
+            strcpy(c.rootfs, optarg); break;
         case 'p':
             if (c.num_listeners >= CAPSULE_LISTENERS_MAX) {
                 fprintf(stderr, "too many --port specs\n"); free(new_argv); return 2;
@@ -524,6 +533,7 @@ static void print_help(FILE *f) {
         "         [--volume PATH] [--disabled]\n"
         "         [--cpu-millis N] [--memory-bytes N] [--storage-bytes N]\n"
         "         [--needs LIST] [--quiesce-hook PATH] [--resume-hook PATH]\n"
+        "         [--bundle ZIP --rootfs DIR]\n"
         "         [--port PROTO:PORT[:HOST[:BIND_PORT]]]...\n"
         "\n"
         "  picoctl [--artifact-root PATH] artifact push DIR\n"

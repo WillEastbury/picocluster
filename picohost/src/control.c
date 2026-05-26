@@ -92,6 +92,7 @@ static int json_escape(const char *in, char *out, size_t cap) {
 static int capsule_to_json(const capsule_t *c, char *out, size_t cap) {
     char name_e[256], www_e[1024], vol_e[1024], exec_e[1024];
     char needs_e[256], quiesce_e[1024], resume_e[1024];
+    char bundle_e[1024], rootfs_e[1024];
     if (json_escape(c->name,    name_e, sizeof name_e) < 0) return -1;
     if (json_escape(c->wwwroot, www_e,  sizeof www_e)  < 0) return -1;
     if (json_escape(c->volume,  vol_e,  sizeof vol_e)  < 0) return -1;
@@ -99,17 +100,20 @@ static int capsule_to_json(const capsule_t *c, char *out, size_t cap) {
     if (json_escape(c->needs,   needs_e, sizeof needs_e) < 0) return -1;
     if (json_escape(c->quiesce_hook, quiesce_e, sizeof quiesce_e) < 0) return -1;
     if (json_escape(c->resume_hook,  resume_e,  sizeof resume_e)  < 0) return -1;
+    if (json_escape(c->bundle_zip, bundle_e, sizeof bundle_e) < 0) return -1;
+    if (json_escape(c->rootfs, rootfs_e, sizeof rootfs_e) < 0) return -1;
 
     int n = snprintf(out, cap,
         "{\"name\":\"%s\",\"uid\":%u,\"gid\":%u,\"enabled\":%s,"
         "\"wwwroot\":\"%s\",\"volume\":\"%s\",\"exec\":\"%s\","
+        "\"bundle\":\"%s\",\"rootfs\":\"%s\","
         "\"resources\":{\"cpu_millis\":%u,\"memory_bytes\":%llu,"
         "\"storage_bytes\":%llu,\"needs\":\"%s\"},"
         "\"hooks\":{\"quiesce\":\"%s\",\"resume\":\"%s\"},"
         "\"listeners\":[",
         name_e, c->uid, c->gid,
         (c->flags & CAPSULE_FLAG_ENABLED) ? "true" : "false",
-        www_e, vol_e, exec_e,
+        www_e, vol_e, exec_e, bundle_e, rootfs_e,
         c->cpu_millis,
         (unsigned long long)c->memory_bytes,
         (unsigned long long)c->storage_bytes,

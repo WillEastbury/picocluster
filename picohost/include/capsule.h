@@ -7,7 +7,7 @@
  *
  *   wire layout (little-endian throughout):
  *     [magic:2 = 0xCA70]
- *     [version:1 = 1]
+ *     [version:1 = 1 or 2]
  *     [flags:1]                          (bit0: enabled)
  *     [uid:4]                            (numeric uid, never 0)
  *     [gid:4]                            (numeric gid, never 0)
@@ -24,6 +24,7 @@
  *     optional extension tail:
  *       [ext_magic:2 = 0x5843]["capsule extension TLVs"...]
  *       TLV: [tag:1][len:1][value:len]
+ *       tags 7/8 (v2): bundle zip path + rootfs path for picopod
  */
 #ifndef PICOHOST_CAPSULE_H
 #define PICOHOST_CAPSULE_H
@@ -33,7 +34,8 @@
 #include <stdint.h>
 
 #define CAPSULE_MAGIC          0xCA70
-#define CAPSULE_VERSION        1
+#define CAPSULE_VERSION        2
+#define CAPSULE_VERSION_MIN    1
 #define CAPSULE_EXT_MAGIC      0x5843
 #define CAPSULE_FLAG_ENABLED   0x01
 
@@ -72,6 +74,8 @@ typedef struct {
     char     needs[CAPSULE_NEEDS_MAX + 1];       /* comma-separated capabilities */
     char     quiesce_hook[CAPSULE_PATH_MAX + 1]; /* "" = none */
     char     resume_hook[CAPSULE_PATH_MAX + 1];  /* "" = none */
+    char     bundle_zip[CAPSULE_PATH_MAX + 1];   /* "" = direct exec; zip rootfs bundle */
+    char     rootfs[CAPSULE_PATH_MAX + 1];       /* "" = host root; absolute rootfs dir */
     uint8_t  num_listeners;
     capsule_listener_t listeners[CAPSULE_LISTENERS_MAX];
 } capsule_t;

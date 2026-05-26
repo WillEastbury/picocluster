@@ -4,6 +4,7 @@
 #   bin/picowald         (Linux picowal daemon)
 #   bin/picoproxy        (SNI/Host + TLS offload proxy)
 #   bin/picohost         (supervisor + control plane)
+#   bin/picopod          (store-only zip rootfs runner)
 #   bin/picoctl          (CLI)
 #   lib/libpicowal.a     (in-process picowal for picohost + picoweb api hook)
 #
@@ -16,7 +17,7 @@ DESTDIR    ?=
 BIN_DIR    := $(CURDIR)/bin
 LIB_DIR    := $(CURDIR)/lib
 
-COMPONENTS := picowald picoproxy picohost picoctl picocert pwtls
+COMPONENTS := picowald picoproxy picohost picoctl picocert picopod pwtls
 
 .PHONY: all clean test install $(COMPONENTS) dirs lib
 
@@ -46,6 +47,9 @@ picoctl: dirs
 picocert: dirs
 	$(MAKE) -C picocert BIN_DIR=$(BIN_DIR)
 
+picopod: dirs
+	$(MAKE) -C picopod BIN_DIR=$(BIN_DIR)
+
 test:
 	@for c in $(COMPONENTS); do $(MAKE) -C $$c test || exit 1; done
 
@@ -60,4 +64,5 @@ install: all
 	install -m 0755 $(BIN_DIR)/picoproxy $(DESTDIR)$(PREFIX)/bin/picoproxy
 	install -m 0755 $(BIN_DIR)/picohost  $(DESTDIR)$(PREFIX)/bin/picohost
 	install -m 0755 $(BIN_DIR)/picoctl   $(DESTDIR)$(PREFIX)/bin/picoctl
+	install -m 0755 $(BIN_DIR)/picopod   $(DESTDIR)$(PREFIX)/bin/picopod
 	install -m 0644 $(LIB_DIR)/libpicowal.a $(DESTDIR)$(PREFIX)/lib/libpicowal.a
