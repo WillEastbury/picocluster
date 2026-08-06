@@ -1,9 +1,12 @@
 # picocert — pure-C self-signed Ed25519 cert generator.
-# Re-uses metalserver/userspace/crypto/{ed25519,sha512} (sibling
-# monorepo, plain C, no third-party deps).
+# Re-uses picoweb/userspace/crypto/{ed25519,sha512} (sibling
+# monorepo, plain C, no third-party deps). Same sibling-discovery rule
+# as pwtls/picowald/picohost: prefer ../../picoweb, fall back to the old
+# ../../metalserver name.
 
 BIN_DIR ?= $(CURDIR)/../bin
-MS      := $(CURDIR)/../../metalserver/userspace/crypto
+PICOWEB_DIR ?= $(if $(wildcard $(CURDIR)/../../picoweb/userspace),$(CURDIR)/../../picoweb,$(CURDIR)/../../metalserver)
+MS      := $(PICOWEB_DIR)/userspace/crypto
 
 CFLAGS  := -O2 -g -Wall -Wextra -Wshadow -Wpedantic -std=c11 \
            -D_GNU_SOURCE -fno-strict-aliasing -fstack-protector-strong

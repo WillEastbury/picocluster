@@ -1,17 +1,18 @@
 # libpwtls.a — picoproxy's TLS 1.3 server engine, built from
-# metalserver/userspace/{tls,crypto} sources. Zero third-party deps.
+# picoweb/userspace/{tls,crypto} sources. Zero third-party deps.
 #
 # Output: $(LIB_DIR)/libpwtls.a
-# Headers used by callers live under metalserver/userspace/{tls,crypto,iov.h}.
+# Headers used by callers live under picoweb/userspace/{tls,crypto,iov.h}.
 
 LIB_DIR ?= $(CURDIR)/../lib
-MS      := $(CURDIR)/../../metalserver/userspace
+PICOWEB_DIR ?= $(if $(wildcard $(CURDIR)/../../picoweb/userspace),$(CURDIR)/../../picoweb,$(CURDIR)/../../metalserver)
+MS      ?= $(PICOWEB_DIR)/userspace
 TLS_SRC := $(MS)/tls
 CRY_SRC := $(MS)/crypto
 
 CFLAGS  ?= -O2 -g -Wall -Wextra -Wshadow -Wpedantic -std=c11 \
            -D_GNU_SOURCE -fno-strict-aliasing -fstack-protector-strong
-# Loosen warnings (metalserver code is vetted there with its own flags).
+# Loosen warnings (picoweb code is vetted there with its own flags).
 PWTLS_CFLAGS := $(CFLAGS) -Wno-pedantic -Wno-shadow -Wno-unused-parameter \
                 -Wno-unused-function -Wno-implicit-fallthrough -Wno-sign-compare
 INCLUDES := -I$(MS) -I$(TLS_SRC) -I$(CRY_SRC)
