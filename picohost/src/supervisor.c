@@ -51,11 +51,36 @@
 #include <unistd.h>
 #include <grp.h>
 #include <limits.h>
+#include <stdarg.h>
 
 #include "picowald.h"
+#include "picowal_client.h"
 #include "picohost.h"
 #include "capsule.h"
+#include "placement.h"
+#include "datagroup.h"
 #include "supervisor.h"
+
+/* How the supervisor launches a capsule. A GENERIC capsule keeps the
+ * historical --www/--port contract; picoweb-kind capsules launch with
+ * picoweb's real CLI (positional PORT WWWROOT + picowal/repl/fence
+ * flags). PW_WAIT means "clustered picoweb whose committed data-group
+ * assignment does not (yet) place this node" — do not run. */
+typedef enum {
+    LK_NONE = 0,        /* unreadable / invalid card */
+    LK_GENERIC,
+    LK_PW_STANDALONE,   /* picoweb, no placement -> single-node, writable, unfenced */
+    LK_PW_PRIMARY,      /* picoweb, committed primary for its data group */
+    LK_PW_FOLLOWER,     /* picoweb, committed follower (read replica) */
+    LK_PW_WAIT,         /* picoweb clustered but not assigned to this node yet */
+} launch_kind_t;
+
+typedef struct {
+    launch_kind_t kind;
+    uint64_t      hash;                       /* capsule (+assignment) bytes */
+    datagroup_t   dg;                         /* valid for PRIMARY/FOLLOWER */
+    char          bind_addr[DATAGROUP_ADDR_MAX + 1]; /* local node host (clustered) */
+} launch_plan_t;
 
 #define MAX_PROCS               64
 #define RECONCILE_INTERVAL_MS 2000
@@ -95,7 +120,12 @@ static pthread_t  g_thread;
 static int        g_signalfd  = -1;
 static int        g_stopfd[2] = {-1, -1};
 static volatile int g_running = 0;
-static picowal_t *g_state;
+static picowal_client_t *g_state;
+static char g_node_id[PLACEMENT_NODE_MAX + 1];
+/* Clustered picoweb launch inputs (set at start). g_repl_token is the
+ * picowal replication secret injected via env, never argv/log. */
+static char g_fence_sock[256];
+static char g_repl_token[128];
 
 /* ------------------------------------------------------------------ */
 /* Utility                                                            */
@@ -304,15 +334,88 @@ static int ensure_rootfs_unpacked(const capsule_t *c, char *err, size_t errcap) 
     return 0;
 }
 
+/* malloc a formatted string (child-side; freed by execve). */
+static char *dupf(const char *fmt, ...) {
+    char tmp[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_end(ap);
+    return strdup(tmp);
+}
+
+/* picoweb's positional listen port: first listener's port, else 8080. */
+static uint16_t pw_port(const capsule_t *c) {
+    if (c->num_listeners > 0 && c->listeners[0].port) return c->listeners[0].port;
+    return 8080;
+}
+
+/* Expand a "%NODE%" token in a capsule volume path to this node's id, so
+ * a single shared picoweb card gives every node its OWN local replica
+ * directory (each node keeps its own copy of the replicated data). In
+ * place, bounded; a no-op when the token is absent. */
+static void subst_node_token(char *path, size_t cap, const char *node) {
+    const char *tok = "%NODE%";
+    char *pos = strstr(path, tok);
+    if (!pos) return;
+    size_t toklen = strlen(tok), nodelen = strlen(node), plen = strlen(path);
+    if (plen - toklen + nodelen >= cap) return;   /* would overflow: leave as-is */
+    size_t tail = plen - (size_t)(pos - path) - toklen;
+    memmove(pos + nodelen, pos + toklen, tail + 1);   /* include NUL */
+    memcpy(pos, node, nodelen);
+}
+
+/* True if s is a bare dotted-quad IPv4 literal (safe for PICOWEB_LISTEN_ADDR). */
+static bool is_ipv4_literal(const char *s) {
+    if (!s || !s[0]) return false;
+    int dots = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p == '.') dots++;
+        else if (*p < '0' || *p > '9') return false;
+    }
+    return dots == 3;
+}
+
 /* Build argv. Returns NULL-terminated array; caller frees the array
- * but not the strings (which point into static buffers we accept as
- * leaking into the child since exec replaces the address space). */
-static char **build_argv(const capsule_t *c, const char *picopod,
-                         char *port_bufs[CAPSULE_LISTENERS_MAX]) {
-    static const int FIXED_MAX = 32;
-    char **argv = calloc((size_t)(FIXED_MAX + 2 * CAPSULE_LISTENERS_MAX), sizeof *argv);
+ * but not the strings (which leak into the child since exec replaces
+ * the address space). */
+static char **build_argv(const capsule_t *c, const launch_plan_t *plan,
+                         const char *picopod) {
+    static const int MAXV = 40 + 2 * CAPSULE_LISTENERS_MAX;
+    char **argv = calloc((size_t)MAXV, sizeof *argv);
     if (!argv) return NULL;
     int n = 0;
+
+    if (plan->kind == LK_PW_STANDALONE || plan->kind == LK_PW_PRIMARY ||
+        plan->kind == LK_PW_FOLLOWER) {
+        /* picoweb's real CLI: positional PORT WWWROOT, then flags. */
+        argv[n++] = (char *)c->exec;
+        argv[n++] = dupf("%u", pw_port(c));
+        argv[n++] = (char *)c->wwwroot;
+        if (c->volume[0]) {
+            argv[n++] = dupf("--picowal-device=%s", c->volume);
+            argv[n++] = (char *)"--picowal-format";
+        }
+        if (plan->kind == LK_PW_PRIMARY) {
+            argv[n++] = (char *)"--picowal-repl";
+            argv[n++] = dupf("--picowal-repl-prefix=%s", plan->dg.repl_prefix);
+            argv[n++] = (char *)"--picowal-cluster";
+            argv[n++] = dupf("--picowal-fence-sock=%s", g_fence_sock);
+            argv[n++] = dupf("--picowal-fence-group=%s", plan->dg.group);
+            argv[n++] = dupf("--picowal-fence-epoch=%llu",
+                             (unsigned long long)plan->dg.epoch);
+            argv[n++] = dupf("--picowal-fence-node=%s", g_node_id);
+        } else if (plan->kind == LK_PW_FOLLOWER) {
+            argv[n++] = (char *)"--picowal-cluster";
+            argv[n++] = dupf("--picowal-replica-of=http://%s:%u%s",
+                             plan->dg.primary_host, plan->dg.primary_port,
+                             plan->dg.repl_prefix);
+        }
+        argv[n] = NULL;
+        return argv;
+    }
+
+    /* Generic capsule: historical --www/--port contract. */
     if (c->rootfs[0]) {
         argv[n++] = (char *)picopod;
         argv[n++] = (char *)"run";
@@ -338,13 +441,9 @@ static char **build_argv(const capsule_t *c, const char *picopod,
                           : (l->proto == CAPSULE_PROTO_HTTPS_OFFLOAD) ? "https-offload"
                           : (l->proto == CAPSULE_PROTO_TCP) ? "tcp"
                           : "udp";
-        char *buf = malloc(128);
+        char *buf = l->host[0] ? dupf("%s:%u:%s", proto, l->port, l->host)
+                               : dupf("%s:%u", proto, l->port);
         if (!buf) { free(argv); return NULL; }
-        if (l->host[0])
-            snprintf(buf, 128, "%s:%u:%s", proto, l->port, l->host);
-        else
-            snprintf(buf, 128, "%s:%u", proto, l->port);
-        port_bufs[i] = buf;
         argv[n++] = (char *)"--port";
         argv[n++] = buf;
     }
@@ -352,8 +451,9 @@ static char **build_argv(const capsule_t *c, const char *picopod,
     return argv;
 }
 
-static char **build_envp(const capsule_t *c) {
-    static const int N = 12;
+static char **build_envp(const capsule_t *c, const launch_plan_t *plan) {
+    /* 12 base vars + up to 2 clustered picoweb vars (write token, bind addr). */
+    static const int N = 14;
     char **e = calloc((size_t)N + 1, sizeof *e);
     if (!e) return NULL;
     char *path = strdup("PATH=/usr/local/bin:/usr/bin:/bin");
@@ -386,11 +486,37 @@ static char **build_envp(const capsule_t *c) {
     e[n++] = logname; e[n++] = shell; e[n++] = tz;
     e[n++] = cpu; e[n++] = mem; e[n++] = storage;
     e[n++] = needs; e[n++] = quiesce; e[n++] = resume;
+
+    /* Clustered picoweb: pass the replication token via env (never argv/
+     * log), and pin the listen address to this node's own address so
+     * primary + followers can share a port on distinct per-node
+     * addresses of one host. */
+    bool clustered = (plan->kind == LK_PW_PRIMARY || plan->kind == LK_PW_FOLLOWER);
+    if (clustered && g_repl_token[0]) {
+        char *tok = dupf("PICOWAL_WRITE_TOKEN=%s", g_repl_token);
+        if (tok) e[n++] = tok;
+    }
+    if (clustered && is_ipv4_literal(plan->bind_addr)) {
+        char *addr = dupf("PICOWEB_LISTEN_ADDR=%s", plan->bind_addr);
+        if (addr) e[n++] = addr;
+    }
     e[n] = NULL;
     return e;
 }
 
-static pid_t spawn_capsule(const capsule_t *c, char *err, size_t errcap) {
+static pid_t spawn_capsule(const capsule_t *c, const launch_plan_t *plan,
+                           char *err, size_t errcap) {
+    /* Clustered picoweb pre-flight: a primary needs both the fence
+     * socket and the replication token; a follower needs the token to
+     * authenticate to the primary's feed. Refuse (back off) if missing,
+     * rather than launch an unfenced/broken instance. */
+    if (plan->kind == LK_PW_PRIMARY) {
+        if (!g_fence_sock[0]) { snprintf(err, errcap, "picoweb primary needs --fence-sock"); return -1; }
+        if (!g_repl_token[0]) { snprintf(err, errcap, "picoweb primary needs --repl-token-file"); return -1; }
+    } else if (plan->kind == LK_PW_FOLLOWER) {
+        if (!g_repl_token[0]) { snprintf(err, errcap, "picoweb follower needs --repl-token-file"); return -1; }
+    }
+
     char vbuf[256];
     if (validate_runtime(c, vbuf, sizeof vbuf) != 0) {
         snprintf(err, errcap, "%s", vbuf);
@@ -445,11 +571,15 @@ static pid_t spawn_capsule(const capsule_t *c, char *err, size_t errcap) {
             child_die(efd, "sigprocmask", errno);
 
         /* Apply rlimits before privilege drop so RLIMIT_NPROC counts
-         * against the new real UID. */
+         * against the new real UID. RLIMIT_NPROC bounds the capsule's
+         * task count: a real capsule is a multi-worker server (picoweb
+         * spawns one worker thread per CPU plus background/replication
+         * threads), so this is generous enough for many-core hosts while
+         * still capping runaway fork/thread bombs. */
         struct rlimit rl;
         rl.rlim_cur = rl.rlim_max = 0;            setrlimit(RLIMIT_CORE,  &rl);
         rl.rlim_cur = rl.rlim_max = 1024;          setrlimit(RLIMIT_NOFILE, &rl);
-        rl.rlim_cur = rl.rlim_max = 64;            setrlimit(RLIMIT_NPROC,  &rl);
+        rl.rlim_cur = rl.rlim_max = 512;           setrlimit(RLIMIT_NPROC,  &rl);
         uint64_t mem_limit = c->memory_bytes ? c->memory_bytes : CAPSULE_MEMORY_DEFAULT_BYTES;
         rl.rlim_cur = rl.rlim_max = (rlim_t)mem_limit; setrlimit(RLIMIT_AS,  &rl);
         rl.rlim_cur = rl.rlim_max = 1ul<<30;       setrlimit(RLIMIT_FSIZE,  &rl);
@@ -476,9 +606,8 @@ static pid_t spawn_capsule(const capsule_t *c, char *err, size_t errcap) {
          * successful execve). */
         close_extra_fds(-1, efd);
 
-        char *port_bufs[CAPSULE_LISTENERS_MAX] = {0};
-        char **argv = build_argv(c, picopod_path, port_bufs);
-        char **envp = build_envp(c);
+        char **argv = build_argv(c, plan, picopod_path);
+        char **envp = build_envp(c, plan);
         if (!argv || !envp) child_die(efd, "argv_envp", ENOMEM);
 
         execve(c->rootfs[0] ? picopod_path : c->exec, argv, envp);
@@ -580,25 +709,78 @@ static void reap_zombies(void) {
     }
 }
 
-static void load_desired(capsule_t *out, uint64_t *out_hash, uint32_t card_id) {
+static bool placement_allows_local(uint32_t card_id) {
+    uint8_t buf[4096];
+    uint32_t got = 0;
+    picowal_api_status_t st = picowal_client_get(g_state, PICOHOST_PACK_PLACEMENTS,
+                                                 card_id, buf, sizeof buf, &got);
+    if (st == PICOWAL_API_NOT_FOUND) return true;
+    if (st != PICOWAL_API_OK) {
+        fprintf(stderr, "picohost: placement read failed for card %u\n", card_id);
+        return false;
+    }
+    placement_t p;
+    if (placement_decode(buf, got, &p) != 0 ||
+        capsule_card_id(p.capsule) != card_id) {
+        fprintf(stderr, "picohost: invalid placement card %u\n", card_id);
+        return false;
+    }
+    return placement_contains_node(&p, g_node_id);
+}
+
+/* Resolve how a capsule should be launched on this node. Loads the
+ * capsule card (filling *out and the change-detection hash) and, for
+ * picoweb-kind capsules, consults placement + the committed data-group
+ * assignment to pick GENERIC / STANDALONE / PRIMARY / FOLLOWER / WAIT.
+ * The assignment bytes are folded into the hash so an epoch or topology
+ * change triggers a graceful restart with fresh args. */
+static void resolve_launch(uint32_t card_id, capsule_t *out, launch_plan_t *plan) {
+    memset(plan, 0, sizeof *plan);
     uint8_t buf[4096]; uint32_t got = 0;
-    if (picowal_get(g_state, PICOHOST_PACK_CAPSULES, card_id,
-                    buf, sizeof buf, &got) != PICOWAL_API_OK) {
+    if (picowal_client_get(g_state, PICOHOST_PACK_CAPSULES, card_id,
+                           buf, sizeof buf, &got) != PICOWAL_API_OK ||
+        capsule_decode(buf, got, out) != 0) {
         out->flags = 0; out->name[0] = '\0';
-        *out_hash = 0;
+        plan->kind = LK_NONE; plan->hash = 0;
         return;
     }
-    if (capsule_decode(buf, got, out) != 0) {
-        out->flags = 0; out->name[0] = '\0';
-        *out_hash = 0;
+    plan->hash = fnv1a64(buf, got);
+
+    if (out->kind != CAPSULE_KIND_PICOWEB) { plan->kind = LK_GENERIC; return; }
+
+    /* picoweb: clustered iff a placement with >=1 target exists. */
+    uint8_t pbuf[4096]; uint32_t plen = 0;
+    placement_t p;
+    bool clustered = picowal_client_get(g_state, PICOHOST_PACK_PLACEMENTS, card_id,
+                                        pbuf, sizeof pbuf, &plen) == PICOWAL_API_OK &&
+                     placement_decode(pbuf, plen, &p) == 0 &&
+                     strcmp(p.capsule, out->name) == 0 && p.num_targets > 0;
+    if (!clustered) { plan->kind = LK_PW_STANDALONE; return; }
+
+    uint8_t dbuf[512]; uint32_t dlen = 0;
+    if (picowal_client_get(g_state, PICO_PACK_DATAGROUPS, card_id,
+                           dbuf, sizeof dbuf, &dlen) != PICOWAL_API_OK ||
+        datagroup_decode(dbuf, dlen, &plan->dg) != 0 ||
+        strcmp(plan->dg.group, out->name) != 0) {
+        plan->kind = LK_PW_WAIT;   /* no assignment yet — wait */
         return;
     }
-    *out_hash = fnv1a64(buf, got);
+    /* Mix the assignment into the change-detection hash. */
+    plan->hash = plan->hash * 1099511628211ull ^ fnv1a64(dbuf, dlen);
+    for (uint8_t i = 0; i < p.num_targets; i++)
+        if (strcmp(p.targets[i].node_id, g_node_id) == 0 &&
+            strlen(p.targets[i].host) <= DATAGROUP_ADDR_MAX)
+            snprintf(plan->bind_addr, sizeof plan->bind_addr, "%s", p.targets[i].host);
+
+    if (datagroup_is_primary(&plan->dg, g_node_id))       plan->kind = LK_PW_PRIMARY;
+    else if (datagroup_is_follower(&plan->dg, g_node_id)) plan->kind = LK_PW_FOLLOWER;
+    else                                                  plan->kind = LK_PW_WAIT;
 }
 
 static void reconcile(void) {
     uint32_t ids[256];
-    uint32_t n = picowal_list(g_state, PICOHOST_PACK_CAPSULES, ids, 256);
+    uint32_t n = 0;
+    picowal_client_list(g_state, PICOHOST_PACK_CAPSULES, ids, 256, &n);
 
     /* Track which slots are still desired, so we can GC the rest. */
     bool slot_seen[MAX_PROCS] = {0};
@@ -607,12 +789,31 @@ static void reconcile(void) {
     pthread_mutex_lock(&g_procs_mu);
 
     for (uint32_t i = 0; i < n; i++) {
-        capsule_t c; uint64_t hash = 0;
-        load_desired(&c, &hash, ids[i]);
+        capsule_t c;
+        launch_plan_t plan;
+        resolve_launch(ids[i], &c, &plan);
         if (!c.name[0]) continue;   /* unreadable / invalid card */
+        /* Per-node volume path for picoweb capsules (each node keeps its
+         * own local replica of the data). */
+        if (plan.kind == LK_PW_PRIMARY || plan.kind == LK_PW_FOLLOWER ||
+            plan.kind == LK_PW_STANDALONE)
+            subst_node_token(c.volume, sizeof c.volume, g_node_id);
+        uint64_t hash = plan.hash;
 
         proc_slot_t *s = slot_find_by_card(ids[i]);
-        bool desired = (c.flags & CAPSULE_FLAG_ENABLED) != 0;
+        /* Whether this node should run the capsule. Generic/standalone
+         * honour placement; a clustered picoweb runs only in the role its
+         * committed assignment gives it (PRIMARY/FOLLOWER), and waits
+         * (does not run) while unassigned. */
+        bool enabled = (c.flags & CAPSULE_FLAG_ENABLED) != 0;
+        bool desired;
+        switch (plan.kind) {
+        case LK_PW_PRIMARY:
+        case LK_PW_FOLLOWER:  desired = enabled; break;
+        case LK_PW_WAIT:
+        case LK_NONE:         desired = false; break;
+        default:              desired = enabled && placement_allows_local(ids[i]); break;
+        }
 
         if (!s) {
             if (!desired) continue;
@@ -630,14 +831,14 @@ static void reconcile(void) {
         slot_seen[s - g_procs] = true;
 
         if (!desired) {
-            /* Card present but disabled. Kill if running. */
+            /* Card present but disabled / unassigned. Kill if running. */
             if (s->state == SLOT_RUNNING) slot_send_term(s);
             continue;
         }
 
         if (s->state == SLOT_RUNNING) {
             if (s->card_hash != hash) {
-                /* Config changed -> graceful restart (R10 generation). */
+                /* Config/topology/epoch changed -> graceful restart. */
                 s->card_hash = hash;
                 s->generation++;
                 slot_send_term(s);
@@ -652,7 +853,7 @@ static void reconcile(void) {
             if (now < s->backoff_until_ms) continue;
             char err[256] = {0};
             s->card_hash = hash;
-            pid_t pid = spawn_capsule(&c, err, sizeof err);
+            pid_t pid = spawn_capsule(&c, &plan, err, sizeof err);
             if (pid <= 0) {
                 fprintf(stderr, "picohost: spawn %s failed: %s\n",
                         c.name, err[0] ? err : "unknown");
@@ -753,9 +954,17 @@ int picohost_supervisor_pre_thread_init(void) {
     return 0;
 }
 
-int picohost_supervisor_start(picowal_t *h) {
-    if (!h) return -1;
-    g_state = h;
+int picohost_supervisor_start(picowal_client_t *state, const char *node_id,
+                              const char *fence_sock, const char *repl_token) {
+    if (!state || !node_id || strlen(node_id) > PLACEMENT_NODE_MAX) return -1;
+    g_state = state;
+    strcpy(g_node_id, node_id);
+    g_fence_sock[0] = '\0';
+    g_repl_token[0] = '\0';
+    if (fence_sock && fence_sock[0] && strlen(fence_sock) < sizeof g_fence_sock)
+        strcpy(g_fence_sock, fence_sock);
+    if (repl_token && repl_token[0] && strlen(repl_token) < sizeof g_repl_token)
+        strcpy(g_repl_token, repl_token);
     memset(g_procs, 0, sizeof g_procs);
 
     sigset_t mask;

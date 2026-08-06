@@ -1,11 +1,23 @@
 #!/bin/bash
 set -e
 cd /mnt/c/source/picocluster
-pkill -9 -f picohost 2>/dev/null || true
-rm -f /tmp/pk.db /tmp/pk.sock
-nohup ./bin/picohost --data /tmp/pk.db --sock /tmp/pk.sock >/tmp/picohost.log 2>&1 &
-disown
+rm -f /tmp/pk.db /tmp/pk.db.node-id /tmp/pk.sock /tmp/pk.state.sock
+
+nohup ./bin/picowald --data /tmp/pk.db --sock /tmp/pk.state.sock >/tmp/picowald.log 2>&1 &
+PW=$!
 sleep 1
+
+nohup ./bin/picohost --state-sock /tmp/pk.state.sock --data /tmp/pk.db --sock /tmp/pk.sock >/tmp/picohost.log 2>&1 &
+PK=$!
+sleep 1
+
+cleanup() {
+    kill "$PK" 2>/dev/null || true
+    wait "$PK" 2>/dev/null || true
+    kill "$PW" 2>/dev/null || true
+    wait "$PW" 2>/dev/null || true
+}
+trap cleanup EXIT
 
 echo '=== version ==='
 ./bin/picoctl --sock /tmp/pk.sock version
@@ -33,6 +45,12 @@ echo '=== ls ==='
 echo '=== get alpha ==='
 ./bin/picoctl --sock /tmp/pk.sock capsules get alpha
 
+echo '=== place alpha ==='
+./bin/picoctl --sock /tmp/pk.sock placements apply alpha \
+    --target node-a=127.0.0.1 --target node-b=10.0.0.2
+./bin/picoctl --sock /tmp/pk.sock placements get alpha
+./bin/picoctl --sock /tmp/pk.sock placements ls
+
 echo '=== rm beta ==='
 ./bin/picoctl --sock /tmp/pk.sock capsules rm beta
 
@@ -42,13 +60,13 @@ echo '=== ls after rm ==='
 echo '=== get missing ==='
 ./bin/picoctl --sock /tmp/pk.sock capsules get beta && echo BAD || echo "expected fail: exit=$?"
 
-echo '=== restart, persistence check ==='
-pkill -9 -f picohost
+echo '=== restart picohost, persistence check ==='
+kill "$PK"
+wait "$PK" 2>/dev/null || true
 sleep 1
-nohup ./bin/picohost --data /tmp/pk.db --sock /tmp/pk.sock >>/tmp/picohost.log 2>&1 &
-disown
+nohup ./bin/picohost --state-sock /tmp/pk.state.sock --data /tmp/pk.db --sock /tmp/pk.sock >>/tmp/picohost.log 2>&1 &
+PK=$!
 sleep 1
 ./bin/picoctl --sock /tmp/pk.sock capsules get alpha
 
-pkill -9 -f picohost
 echo '=== ALL OK ==='

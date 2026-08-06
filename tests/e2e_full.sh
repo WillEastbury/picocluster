@@ -1,21 +1,17 @@
 #!/bin/bash
 # e2e_full.sh — end-to-end smoke covering every shipped component.
 #
-# Boots picohost + picoproxy, deploys an artifact, applies two
-# capsules, drives traffic through the proxy by Host header, kills
+# Boots picowald + picohost + picoproxy, deploys an artifact, applies
+# two capsules, drives traffic through the proxy by Host header, kills
 # a capsule and verifies the supervisor restarts it, restarts
-# picohost and verifies state survives, exercises picowald
-# --check / --dump-pack / --backup, then validates that backup +
-# restart yields the same routes.
+# picohost and verifies state survives (picowald, not picohost, owns
+# it), exercises picowald --check / --dump-pack / --backup, then
+# validates that backup + restart yields the same routes.
 
 set -e
 cd /mnt/c/source/picocluster
 
-# ---- clean slate ----
-pkill -9 -f picohost  2>/dev/null || true
-pkill -9 -f picoproxy 2>/dev/null || true
-pkill -9 -f tiny_http 2>/dev/null || true
-rm -f  /tmp/pk.db /tmp/pk.db.bk /tmp/pk.db.lkg /tmp/pk.sock
+rm -f  /tmp/pk.db /tmp/pk.db.bk /tmp/pk.db.lkg /tmp/pk.db.node-id /tmp/pk.sock /tmp/pk.state.sock
 rm -rf /tmp/arts /tmp/pkroot /tmp/site /tmp/picocluster-logs
 mkdir -p /tmp/pkroot /tmp/picocluster-logs /tmp/site
 echo '<h1>alpha</h1>' > /tmp/site/index.html
@@ -31,10 +27,22 @@ exec /tmp/tiny_http --name beta "$@"
 EOF
 chmod 755 /tmp/cap_alpha.sh /tmp/cap_beta.sh
 
+PW=
+PK=
+PX=
+cleanup() {
+    [ -n "$PK" ] && { kill "$PK" 2>/dev/null || true; wait "$PK" 2>/dev/null || true; }
+    [ -n "$PX" ] && { kill "$PX" 2>/dev/null || true; wait "$PX" 2>/dev/null || true; }
+    [ -n "$PW" ] && { kill "$PW" 2>/dev/null || true; wait "$PW" 2>/dev/null || true; }
+}
+trap cleanup EXIT
+
 # ---- start daemons ----
-./bin/picohost  --data /tmp/pk.db --sock /tmp/pk.sock >/tmp/picohost.log  2>&1 &
+./bin/picowald  --data /tmp/pk.db --sock /tmp/pk.state.sock        >/tmp/picowald.log   2>&1 &
+PW=$!; sleep 1
+./bin/picohost  --state-sock /tmp/pk.state.sock --data /tmp/pk.db --sock /tmp/pk.sock >/tmp/picohost.log  2>&1 &
 PK=$!; sleep 1
-./bin/picoproxy --data /tmp/pk.db --http 18988             >/tmp/picoproxy.log 2>&1 &
+./bin/picoproxy --state-sock /tmp/pk.state.sock --data /tmp/pk.db --http 18988         >/tmp/picoproxy.log 2>&1 &
 PX=$!; sleep 1
 
 MY_UID=$(id -u); MY_GID=$(id -g)
@@ -76,12 +84,11 @@ NEW_PID=$(pgrep -fo 'tiny_http --name alpha' || true)
 [ -n "$NEW_PID" ] && [ "$NEW_PID" != "$ALPHA_PID" ] || { echo "FAIL no restart (old=$ALPHA_PID new=$NEW_PID)"; exit 1; }
 echo "restart ok: $ALPHA_PID -> $NEW_PID"
 
-# ---- restart picohost, verify state and child cleanup ----
+# ---- restart picohost, verify state survives in picowald ----
 echo '=== restart picohost ==='
-kill $PK; wait $PK 2>/dev/null || true
-pkill -9 -f tiny_http 2>/dev/null || true
+kill "$PK"; wait "$PK" 2>/dev/null || true
 sleep 1
-./bin/picohost --data /tmp/pk.db --sock /tmp/pk.sock >/tmp/picohost2.log 2>&1 &
+./bin/picohost --state-sock /tmp/pk.state.sock --data /tmp/pk.db --sock /tmp/pk.sock >/tmp/picohost2.log 2>&1 &
 PK=$!; sleep 3
 
 LS=$(./bin/picoctl --sock /tmp/pk.sock capsules ls)
@@ -91,7 +98,7 @@ echo "after-restart: $LS"
 PIDS=$(pgrep -cf tiny_http)
 [ "$PIDS" -ge 2 ] || { echo "FAIL respawn count $PIDS"; exit 1; }
 
-# ---- picowald mode coverage ----
+# ---- picowald mode coverage (one-shot modes, daemon stays up) ----
 echo '=== picowald --check ==='
 ./bin/picowald --check --data /tmp/pk.db
 echo '=== picowald --backup ==='
@@ -100,11 +107,16 @@ echo '=== picowald --dump-pack capsules ==='
 ./bin/picowald --dump-pack capsules --data /tmp/pk.db | head -c 200; echo
 
 # ---- restore backup, verify same routes ----
-echo '=== stop picohost, swap to backup, restart ==='
-kill $PK; wait $PK 2>/dev/null || true
-pkill -9 -f tiny_http 2>/dev/null || true
+# picowald is the sole owner of the state file, so it must be stopped
+# before the file underneath it is swapped, then restarted so it
+# picks up the restored content.
+echo '=== stop picohost + picowald, swap to backup, restart ==='
+kill "$PK"; wait "$PK" 2>/dev/null || true
+kill "$PW"; wait "$PW" 2>/dev/null || true
 cp /tmp/pk.db.bk /tmp/pk.db
-./bin/picohost --data /tmp/pk.db --sock /tmp/pk.sock >/tmp/picohost3.log 2>&1 &
+./bin/picowald --data /tmp/pk.db --sock /tmp/pk.state.sock >/tmp/picowald2.log 2>&1 &
+PW=$!; sleep 1
+./bin/picohost --state-sock /tmp/pk.state.sock --data /tmp/pk.db --sock /tmp/pk.sock >/tmp/picohost3.log 2>&1 &
 PK=$!; sleep 2
 LS2=$(./bin/picoctl --sock /tmp/pk.sock capsules ls)
 [[ "$LS2" == *"\"name\":\"alpha\""* ]] || { echo FAIL post-restore alpha; exit 1; }
@@ -114,10 +126,5 @@ echo "post-restore-ls: $LS2"
 echo '=== tls provision ==='
 ./scripts/picohost-provision-tls gamma gamma.local /tmp/tls-gamma
 [ -s /tmp/tls-gamma/server.crt ] && [ -s /tmp/tls-gamma/internal.spki ] || { echo FAIL tls; exit 1; }
-
-# ---- shutdown ----
-kill $PK $PX 2>/dev/null || true
-wait $PK $PX 2>/dev/null || true
-pkill -9 -f tiny_http 2>/dev/null || true
 
 echo '=== ALL OK ==='

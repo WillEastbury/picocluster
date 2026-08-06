@@ -9,14 +9,17 @@ cd "$(dirname "$0")/.."
 BIN=$PWD/bin
 TMP=$(mktemp -d /tmp/pcoffload.XXXXXX)
 DB=$TMP/state.db
+STATE_SOCK=$TMP/pk.state.sock
 SOCK=$TMP/pk.sock
 LOG=$TMP/proxy.log
 PKLOG=$TMP/pk.log
+PWLOG=$TMP/wald.log
 
 cleanup() {
   set +e
   [ -n "${PROXY_PID:-}" ] && kill $PROXY_PID 2>/dev/null
   [ -n "${PK_PID:-}" ]    && kill $PK_PID    2>/dev/null
+  [ -n "${PW_PID:-}" ]    && kill $PW_PID    2>/dev/null
   pkill -f "$TMP/cap_gamma.sh" 2>/dev/null
   pkill -f "nc -l -p 18301"    2>/dev/null
   sleep 0.3
@@ -45,8 +48,12 @@ EOF
 chmod +x "$TMP/cap_gamma.sh"
 mkdir -p "$TMP/pkroot"
 
-# --- start picohost ---
-"$BIN/picohost" --data "$DB" --sock "$SOCK" >"$PKLOG" 2>&1 &
+# --- start picowald + picohost ---
+"$BIN/picowald" --data "$DB" --sock "$STATE_SOCK" >"$PWLOG" 2>&1 &
+PW_PID=$!
+sleep 1
+
+"$BIN/picohost" --state-sock "$STATE_SOCK" --data "$DB" --sock "$SOCK" >"$PKLOG" 2>&1 &
 PK_PID=$!
 sleep 1
 
@@ -62,7 +69,7 @@ MY_UID=$(id -u); MY_GID=$(id -g)
 sleep 2
 
 # --- start picoproxy with TLS offload on :18443 ---
-"$BIN/picoproxy" --data "$DB" --tls-offload 18443 --certs-dir "$TMP/tls" \
+"$BIN/picoproxy" --state-sock "$STATE_SOCK" --data "$DB" --tls-offload 18443 --certs-dir "$TMP/tls" \
     >"$LOG" 2>&1 &
 PROXY_PID=$!
 sleep 1
@@ -97,4 +104,5 @@ echo "=== FAIL ==="
 echo "--- s_client stderr ---"; tail -20 "$TMP/sclient.err"
 echo "--- picoproxy log ---";   tail -30 "$LOG"
 echo "--- picohost log ---";    tail -20 "$PKLOG"
+echo "--- picowald log ---";    tail -20 "$PWLOG"
 exit 1

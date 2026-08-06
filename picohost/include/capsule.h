@@ -50,6 +50,16 @@
 #define CAPSULE_PROTO_TCP              3
 #define CAPSULE_PROTO_UDP              4
 
+/* Capsule runtime kind. Selects how the supervisor builds the child's
+ * argv: a GENERIC capsule keeps the historical `--www <dir> --port
+ * <proto:port:host>` contract; a PICOWEB capsule launches picoweb with
+ * its real CLI (positional PORT WWWROOT, plus picowal/replication/fence
+ * flags for clustered data). Encoded as ext TLV tag 9; absent => 0
+ * (generic) so every pre-existing card keeps its behaviour. */
+#define CAPSULE_KIND_GENERIC           0
+#define CAPSULE_KIND_PICOWEB           1
+#define CAPSULE_KIND_MAX               1
+
 #define CAPSULE_MEMORY_DEFAULT_BYTES   (256ull << 20)
 #define CAPSULE_MEMORY_MIN_BYTES       (16ull  << 20)
 
@@ -62,6 +72,7 @@ typedef struct {
 
 typedef struct {
     uint8_t  flags;
+    uint8_t  kind;                         /* CAPSULE_KIND_* (0 = generic) */
     uint32_t uid;
     uint32_t gid;
     uint32_t cpu_millis;                   /* 0 = unset/declarative */

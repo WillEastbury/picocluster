@@ -9,8 +9,6 @@ if ! unshare -Urmpf sh -c 'mount -t proc proc /proc' >/dev/null 2>&1; then
     exit 0
 fi
 
-pkill -9 -x picohost 2>/dev/null || true
-pkill -9 -x picopod 2>/dev/null || true
 rm -rf /tmp/picopod-e2e /tmp/picocluster-logs/pod.log
 mkdir -p /tmp/picopod-e2e/src/app /tmp/picopod-e2e/root-parent /tmp/picocluster-logs
 
@@ -41,12 +39,25 @@ echo "=== direct picopod unpack ==="
 ./bin/picopod unpack --zip /tmp/picopod-e2e/rootfs.zip --rootfs /tmp/picopod-e2e/direct-root
 test -x /tmp/picopod-e2e/direct-root/app/payload
 
-rm -f /tmp/pod.db /tmp/pod.sock /tmp/picohost-picopod.log
+rm -f /tmp/pod.db /tmp/pod.db.node-id /tmp/pod.sock /tmp/pod.state.sock /tmp/picohost-picopod.log /tmp/picowald-picopod.log
+
+WALD_PID=
+HOST_PID=
+cleanup() {
+    [ -n "$HOST_PID" ] && { kill "$HOST_PID" 2>/dev/null || true; wait "$HOST_PID" 2>/dev/null || true; }
+    [ -n "$WALD_PID" ] && { kill "$WALD_PID" 2>/dev/null || true; wait "$WALD_PID" 2>/dev/null || true; }
+}
+trap cleanup EXIT
+
+nohup ./bin/picowald --data /tmp/pod.db --sock /tmp/pod.state.sock \
+    >/tmp/picowald-picopod.log 2>&1 &
+WALD_PID=$!
+sleep 1
+
 PICOHOST_PICOPOD=/mnt/c/source/picocluster/bin/picopod \
-    nohup ./bin/picohost --data /tmp/pod.db --sock /tmp/pod.sock \
+    nohup ./bin/picohost --state-sock /tmp/pod.state.sock --data /tmp/pod.db --sock /tmp/pod.sock \
     >/tmp/picohost-picopod.log 2>&1 &
 HOST_PID=$!
-disown
 sleep 1
 
 MY_UID=$(id -u)
@@ -66,8 +77,8 @@ sleep 4
 if ! grep -q "picopod capsule alive" /tmp/picocluster-logs/pod.log; then
     echo "FAIL: capsule did not run from picopod rootfs"
     echo "--- picohost log ---"; cat /tmp/picohost-picopod.log
+    echo "--- picowald log ---"; cat /tmp/picowald-picopod.log
     echo "--- pod log ---"; cat /tmp/picocluster-logs/pod.log 2>/dev/null || true
-    kill "$HOST_PID" 2>/dev/null || true
     exit 1
 fi
 
@@ -76,10 +87,7 @@ echo "=== delete picopod capsule ==="
 sleep 7
 if pgrep -f "/app/payload" >/dev/null; then
     echo "FAIL: payload still alive after capsule delete"
-    kill "$HOST_PID" 2>/dev/null || true
     exit 1
 fi
 
-kill "$HOST_PID"
-wait "$HOST_PID" 2>/dev/null || true
 echo "=== PICO POD OK ==="

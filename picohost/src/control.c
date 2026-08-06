@@ -20,9 +20,14 @@
 #include <poll.h>
 
 #include "picowald.h"
+#include "picowal_client.h"
 #include "picohost.h"
 #include "capsule.h"
 #include "control.h"
+#include "cluster_link.h"
+#include "datagroup.h"
+#include "gossip.h"
+#include "placement.h"
 
 #define CAP_HEAD_MAX   2048
 #define CAP_BODY_MAX   (16 * 1024)
@@ -32,7 +37,9 @@ static int       g_listen_fd = -1;
 static int       g_stopfd[2] = {-1, -1};
 static volatile int g_running = 0;
 static char      g_sock_path[256];
-static picowal_t *g_state;
+static picowal_client_t *g_state;
+
+static int json_escape(const char *in, char *out, size_t cap);
 
 /* ------------------------------------------------------------------ */
 /* Tiny HTTP helpers                                                  */
@@ -71,6 +78,34 @@ static void send_500(int fd, const char *why) {
     send_text(fd, 500, "Internal Server Error", buf);
 }
 
+/* Cluster write fencing: when the local picowald is a follower a
+ * mutation comes back NOT_LEADER with a leader hint; surface it as a
+ * 421 so the caller can retry against the leader. NO_QUORUM (leader but
+ * no majority) becomes a 503. Returns true if it emitted a response. */
+static bool handled_write_redirect(int fd, picowal_api_status_t st,
+                                   const picowal_leader_hint_t *hint) {
+    if (st == PICOWAL_API_OK) return false;
+    if (hint && hint->not_leader) {
+        char id_e[160] = "", addr_e[160] = "";
+        (void)json_escape(hint->leader_id, id_e, sizeof id_e);
+        (void)json_escape(hint->leader_addr, addr_e, sizeof addr_e);
+        char out[512];
+        snprintf(out, sizeof out,
+            "{\"error\":\"not leader\",\"leader\":\"%s\",\"leader_address\":\"%s\","
+            "\"leader_port\":%u,\"term\":%llu}\n",
+            hint->leader_known ? id_e : "", hint->leader_known ? addr_e : "",
+            hint->leader_port, (unsigned long long)hint->term);
+        send_json(fd, 421, "Misdirected Request", out);
+        return true;
+    }
+    if (hint && hint->no_quorum) {
+        send_text(fd, 503, "Service Unavailable",
+                  "cluster has no quorum; write rejected\n");
+        return true;
+    }
+    return false;
+}
+
 /* ------------------------------------------------------------------ */
 /* JSON helpers — minimal, single-pass escaping for capsule fields.   */
 /* ------------------------------------------------------------------ */
@@ -104,14 +139,15 @@ static int capsule_to_json(const capsule_t *c, char *out, size_t cap) {
     if (json_escape(c->rootfs, rootfs_e, sizeof rootfs_e) < 0) return -1;
 
     int n = snprintf(out, cap,
-        "{\"name\":\"%s\",\"uid\":%u,\"gid\":%u,\"enabled\":%s,"
+        "{\"name\":\"%s\",\"kind\":\"%s\",\"uid\":%u,\"gid\":%u,\"enabled\":%s,"
         "\"wwwroot\":\"%s\",\"volume\":\"%s\",\"exec\":\"%s\","
         "\"bundle\":\"%s\",\"rootfs\":\"%s\","
         "\"resources\":{\"cpu_millis\":%u,\"memory_bytes\":%llu,"
         "\"storage_bytes\":%llu,\"needs\":\"%s\"},"
         "\"hooks\":{\"quiesce\":\"%s\",\"resume\":\"%s\"},"
         "\"listeners\":[",
-        name_e, c->uid, c->gid,
+        name_e, c->kind == CAPSULE_KIND_PICOWEB ? "picoweb" : "generic",
+        c->uid, c->gid,
         (c->flags & CAPSULE_FLAG_ENABLED) ? "true" : "false",
         www_e, vol_e, exec_e, bundle_e, rootfs_e,
         c->cpu_millis,
@@ -140,6 +176,28 @@ static int capsule_to_json(const capsule_t *c, char *out, size_t cap) {
     n = snprintf(out + off, cap - off, "]}\n");
     if (n < 0 || (size_t)(off + n) >= cap) return -1;
     return (int)(off + n);
+}
+
+static int placement_to_json(const placement_t *p, char *out, size_t cap) {
+    char capsule_e[256];
+    if (json_escape(p->capsule, capsule_e, sizeof capsule_e) < 0) return -1;
+    int n = snprintf(out, cap, "{\"capsule\":\"%s\",\"targets\":[", capsule_e);
+    if (n < 0 || (size_t)n >= cap) return -1;
+    size_t off = (size_t)n;
+    for (uint8_t i = 0; i < p->num_targets; i++) {
+        char node_e[256], host_e[1024];
+        if (json_escape(p->targets[i].node_id, node_e, sizeof node_e) < 0 ||
+            json_escape(p->targets[i].host, host_e, sizeof host_e) < 0)
+            return -1;
+        n = snprintf(out + off, cap - off,
+                     "%s{\"node\":\"%s\",\"host\":\"%s\"}",
+                     i ? "," : "", node_e, host_e);
+        if (n < 0 || (size_t)n >= cap - off) return -1;
+        off += (size_t)n;
+    }
+    n = snprintf(out + off, cap - off, "]}\n");
+    if (n < 0 || (size_t)n >= cap - off) return -1;
+    return (int)(off + (size_t)n);
 }
 
 /* ------------------------------------------------------------------ */
@@ -223,7 +281,8 @@ static ssize_t read_full(int fd, void *buf, size_t need) {
 
 static void handle_capsules_list(int fd) {
     uint32_t ids[1024];
-    uint32_t n = picowal_list(g_state, PICOHOST_PACK_CAPSULES, ids, 1024);
+    uint32_t n = 0;
+    picowal_client_list(g_state, PICOHOST_PACK_CAPSULES, ids, 1024, &n);
 
     /* Build JSON: [{"name":..,"card":..}, ...] */
     char out[16384];
@@ -236,8 +295,8 @@ static void handle_capsules_list(int fd) {
     for (uint32_t i = 0; i < n; i++) {
         uint8_t  buf[4096];
         uint32_t got = 0;
-        if (picowal_get(g_state, PICOHOST_PACK_CAPSULES, ids[i],
-                        buf, sizeof buf, &got) != PICOWAL_API_OK) continue;
+        if (picowal_client_get(g_state, PICOHOST_PACK_CAPSULES, ids[i],
+                               buf, sizeof buf, &got) != PICOWAL_API_OK) continue;
         capsule_t c;
         if (capsule_decode(buf, got, &c) != 0) continue;
         char one[4096];
@@ -261,8 +320,8 @@ static void handle_capsule_get(int fd, const char *name) {
     uint32_t cid = capsule_card_id(name);
     uint8_t  buf[4096];
     uint32_t got = 0;
-    picowal_api_status_t st = picowal_get(g_state, PICOHOST_PACK_CAPSULES, cid,
-                                          buf, sizeof buf, &got);
+    picowal_api_status_t st = picowal_client_get(g_state, PICOHOST_PACK_CAPSULES, cid,
+                                                 buf, sizeof buf, &got);
     if (st == PICOWAL_API_NOT_FOUND) { send_404(fd); return; }
     if (st != PICOWAL_API_OK)        { send_500(fd, "get"); return; }
     capsule_t c;
@@ -285,8 +344,10 @@ static void handle_capsule_put(int fd, const char *name,
         return;
     }
     uint32_t cid = capsule_card_id(name);
-    picowal_api_status_t st = picowal_put(g_state, PICOHOST_PACK_CAPSULES,
-                                          cid, body, (uint32_t)blen);
+    picowal_leader_hint_t hint;
+    picowal_api_status_t st = picowal_client_put_ex(g_state, PICOHOST_PACK_CAPSULES,
+                                                    cid, body, (uint32_t)blen, &hint);
+    if (handled_write_redirect(fd, st, &hint)) return;
     if (st != PICOWAL_API_OK) { send_500(fd, "put"); return; }
     char out[4096];
     if (capsule_to_json(&c, out, sizeof out) < 0) { send_500(fd, "json"); return; }
@@ -295,10 +356,308 @@ static void handle_capsule_put(int fd, const char *name,
 
 static void handle_capsule_delete(int fd, const char *name) {
     uint32_t cid = capsule_card_id(name);
-    picowal_api_status_t st = picowal_delete(g_state, PICOHOST_PACK_CAPSULES, cid);
+    picowal_leader_hint_t hint;
+    picowal_api_status_t st = picowal_client_delete_ex(g_state, PICOHOST_PACK_CAPSULES,
+                                                       cid, &hint);
+    if (handled_write_redirect(fd, st, &hint)) return;
     if (st == PICOWAL_API_NOT_FOUND) { send_404(fd); return; }
     if (st != PICOWAL_API_OK)        { send_500(fd, "delete"); return; }
+    st = picowal_client_delete(g_state, PICOHOST_PACK_PLACEMENTS, cid);
+    if (st != PICOWAL_API_OK && st != PICOWAL_API_NOT_FOUND)
+        fprintf(stderr, "picohost: failed to delete placement for %s\n", name);
     send_text(fd, 200, "OK", "deleted\n");
+}
+
+static void handle_placements_list(int fd) {
+    uint32_t ids[1024];
+    uint32_t n = 0;
+    picowal_client_list(g_state, PICOHOST_PACK_PLACEMENTS, ids, 1024, &n);
+    char out[16384];
+    size_t off = 0;
+    out[off++] = '[';
+    bool first = true;
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t buf[4096];
+        uint32_t got = 0;
+        if (picowal_client_get(g_state, PICOHOST_PACK_PLACEMENTS, ids[i],
+                               buf, sizeof buf, &got) != PICOWAL_API_OK)
+            continue;
+        placement_t p;
+        if (placement_decode(buf, got, &p) != 0 ||
+            capsule_card_id(p.capsule) != ids[i])
+            continue;
+        char one[4096];
+        if (placement_to_json(&p, one, sizeof one) < 0) continue;
+        size_t one_len = strlen(one);
+        if (one_len && one[one_len - 1] == '\n') one_len--;
+        size_t comma_len = first ? 0u : 1u;
+        if (off + comma_len + one_len + 3 > sizeof out) break;
+        if (!first) out[off++] = ',';
+        first = false;
+        memcpy(out + off, one, one_len);
+        off += one_len;
+    }
+    if (off + 3 > sizeof out) {
+        send_500(fd, "placement json overflow");
+        return;
+    }
+    out[off++] = ']';
+    out[off++] = '\n';
+    out[off] = '\0';
+    send_json(fd, 200, "OK", out);
+}
+
+static const char *gossip_state_text(gossip_peer_state_t s) {
+    switch (s) {
+    case GOSSIP_PEER_ALIVE:   return "alive";
+    case GOSSIP_PEER_SUSPECT: return "suspect";
+    case GOSSIP_PEER_DEAD:    return "dead";
+    default:                  return "unknown";
+    }
+}
+
+/* Serialise the local picowald raft status (from the cluster link) as
+ * a JSON object. Returns bytes written, or -1 on overflow. When
+ * clustering is disabled this is just {"enabled":false}. */
+static int cluster_status_json(char *out, size_t cap) {
+    picohost_cluster_status_t s;
+    if (picohost_cluster_link_status(&s) != 0)
+        return snprintf(out, cap, "{\"enabled\":false}");
+    char node_e[160] = "", lead_e[160] = "";
+    (void)json_escape(s.node_id, node_e, sizeof node_e);
+    (void)json_escape(s.leader_id, lead_e, sizeof lead_e);
+    int n = snprintf(out, cap,
+        "{\"enabled\":true,\"node_id\":\"%s\",\"role\":\"%s\",\"term\":%llu,"
+        "\"leader\":\"%s\",\"have_quorum\":%s,\"commit_index\":%llu,"
+        "\"applied_index\":%llu,\"last_log_index\":%llu,\"snapshot_index\":%llu,"
+        "\"cluster_id\":\"%016llx\",\"voter_count\":%d,\"member_count\":%d,\"members\":[",
+        node_e, picohost_cluster_role_name(s.role), (unsigned long long)s.term,
+        lead_e, s.have_quorum ? "true" : "false",
+        (unsigned long long)s.commit_index, (unsigned long long)s.applied_index,
+        (unsigned long long)s.last_log_index, (unsigned long long)s.snapshot_index,
+        (unsigned long long)s.cluster_id, s.voter_count, s.member_count);
+    if (n < 0 || (size_t)n >= cap) return -1;
+    size_t off = (size_t)n;
+    for (int i = 0; i < s.member_count && i < PICOHOST_CLUSTER_MAX_MEMBERS; i++) {
+        char mid[160] = "";
+        (void)json_escape(s.members[i].node_id, mid, sizeof mid);
+        int m = snprintf(out + off, cap - off,
+            "%s{\"node_id\":\"%s\",\"voter\":%s,\"reachable\":%s,\"match_index\":%llu}",
+            i ? "," : "", mid, s.members[i].voter ? "true" : "false",
+            s.members[i].reachable ? "true" : "false",
+            (unsigned long long)s.members[i].match_index);
+        if (m < 0 || off + (size_t)m + 2 >= cap) break;
+        off += (size_t)m;
+    }
+    int t = snprintf(out + off, cap - off, "]}");
+    if (t < 0 || off + (size_t)t >= cap) return -1;
+    return (int)(off + (size_t)t);
+}
+
+static void handle_cluster_status(int fd) {
+    char out[8192];
+    if (cluster_status_json(out, sizeof out) < 0) { send_500(fd, "cluster json"); return; }
+    send_json(fd, 200, "OK", out);
+}
+
+static void handle_nodes_list(int fd) {
+    picohost_gossip_member_view_t members[GOSSIP_MAX_MEMBERS];
+    int count = 0;
+    char owner[GOSSIP_NODE_ID_MAX + 1] = {0};
+    bool enabled = picohost_gossip_snapshot(members, GOSSIP_MAX_MEMBERS, &count, owner) == 0;
+
+    char owner_e[GOSSIP_NODE_ID_MAX * 2 + 4];
+    if (json_escape(owner, owner_e, sizeof owner_e) < 0) owner_e[0] = '\0';
+
+    char out[16384];
+    int n = snprintf(out, sizeof out, "{\"enabled\":%s,\"bootstrap_owner\":\"%s\",\"nodes\":[",
+                     enabled ? "true" : "false", owner_e);
+    if (n < 0 || (size_t)n >= sizeof out) { send_500(fd, "nodes json overflow"); return; }
+    size_t off = (size_t)n;
+
+    for (int i = 0; i < count; i++) {
+        const picohost_gossip_member_view_t *m = &members[i];
+        char node_e[GOSSIP_NODE_ID_MAX * 2 + 4], addr_e[GOSSIP_ADDRESS_MAX * 2 + 4];
+        if (json_escape(m->node_id, node_e, sizeof node_e) < 0) continue;
+        if (json_escape(m->address, addr_e, sizeof addr_e) < 0) continue;
+        char one[512];
+        int one_len = snprintf(one, sizeof one,
+            "%s{\"node_id\":\"%s\",\"address\":\"%s\",\"gossip_port\":%u,"
+            "\"repl_port\":%u,\"incarnation\":%u,\"age_seconds\":%u,"
+            "\"state\":\"%s\",\"self\":%s}",
+            i == 0 ? "" : ",", node_e, addr_e, m->gossip_port, m->repl_port,
+            m->incarnation, m->age_seconds, gossip_state_text(m->state),
+            m->is_self ? "true" : "false");
+        if (one_len < 0 || off + (size_t)one_len + 3 > sizeof out) break;
+        memcpy(out + off, one, (size_t)one_len);
+        off += (size_t)one_len;
+    }
+    /* Append the local raft status so operators see leadership/term/
+     * quorum alongside gossip membership in one call. */
+    if (off + 14 > sizeof out) { send_500(fd, "nodes json overflow"); return; }
+    out[off++] = ']';
+    memcpy(out + off, ",\"cluster\":", 11); off += 11;
+    int cn = cluster_status_json(out + off, sizeof out - off - 2);
+    if (cn < 0) { send_500(fd, "nodes json overflow"); return; }
+    off += (size_t)cn;
+    out[off++] = '}'; out[off++] = '\n'; out[off] = '\0';
+    send_json(fd, 200, "OK", out);
+}
+
+static void handle_placement_get(int fd, const char *name) {
+    uint32_t cid = capsule_card_id(name);
+    uint8_t buf[4096];
+    uint32_t got = 0;
+    picowal_api_status_t st = picowal_client_get(g_state, PICOHOST_PACK_PLACEMENTS,
+                                                 cid, buf, sizeof buf, &got);
+    if (st == PICOWAL_API_NOT_FOUND) { send_404(fd); return; }
+    if (st != PICOWAL_API_OK) { send_500(fd, "get placement"); return; }
+    placement_t p;
+    if (placement_decode(buf, got, &p) != 0 || strcmp(p.capsule, name) != 0) {
+        send_500(fd, "decode placement");
+        return;
+    }
+    char out[4096];
+    if (placement_to_json(&p, out, sizeof out) < 0) {
+        send_500(fd, "placement json");
+        return;
+    }
+    send_json(fd, 200, "OK", out);
+}
+
+static void handle_placement_put(int fd, const char *name,
+                                 const uint8_t *body, size_t blen) {
+    placement_t p;
+    if (placement_decode(body, blen, &p) != 0) {
+        send_400(fd, "decode placement");
+        return;
+    }
+    if (strcmp(p.capsule, name) != 0) {
+        send_400(fd, "name in URL does not match placement");
+        return;
+    }
+    uint32_t cid = capsule_card_id(name);
+    uint8_t capsule_buf[4096];
+    uint32_t capsule_len = 0;
+    if (picowal_client_get(g_state, PICOHOST_PACK_CAPSULES, cid, capsule_buf,
+                           sizeof capsule_buf, &capsule_len) != PICOWAL_API_OK) {
+        send_404(fd);
+        return;
+    }
+    capsule_t capsule;
+    if (capsule_decode(capsule_buf, capsule_len, &capsule) != 0 ||
+        strcmp(capsule.name, name) != 0) {
+        send_404(fd);
+        return;
+    }
+    picowal_leader_hint_t hint;
+    picowal_api_status_t st = picowal_client_put_ex(g_state, PICOHOST_PACK_PLACEMENTS,
+                                                    cid, body, (uint32_t)blen, &hint);
+    if (handled_write_redirect(fd, st, &hint)) return;
+    if (st != PICOWAL_API_OK) {
+        send_500(fd, "put placement");
+        return;
+    }
+    char out[4096];
+    if (placement_to_json(&p, out, sizeof out) < 0) {
+        send_500(fd, "placement json");
+        return;
+    }
+    send_json(fd, 200, "OK", out);
+}
+
+static void handle_placement_delete(int fd, const char *name) {
+    uint32_t cid = capsule_card_id(name);
+    picowal_leader_hint_t hint;
+    picowal_api_status_t st = picowal_client_delete_ex(g_state,
+                                                       PICOHOST_PACK_PLACEMENTS, cid, &hint);
+    if (handled_write_redirect(fd, st, &hint)) return;
+    if (st == PICOWAL_API_NOT_FOUND) { send_404(fd); return; }
+    if (st != PICOWAL_API_OK) { send_500(fd, "delete placement"); return; }
+    send_text(fd, 200, "OK", "deleted\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* Data-group assignments (read-only over the control API; the reconciler
+ * owns writes). */
+/* ------------------------------------------------------------------ */
+
+static int datagroup_to_json(const datagroup_t *d, char *out, size_t cap) {
+    char grp[160], pn[160], ph[160];
+    (void)json_escape(d->group, grp, sizeof grp);
+    (void)json_escape(d->primary_node, pn, sizeof pn);
+    (void)json_escape(d->primary_host, ph, sizeof ph);
+    int n = snprintf(out, cap,
+        "{\"group\":\"%s\",\"epoch\":%llu,\"assigned\":%s,\"primary_node\":\"%s\","
+        "\"primary_host\":\"%s\",\"primary_port\":%u,\"repl_prefix\":\"%s\",\"followers\":[",
+        grp, (unsigned long long)d->epoch,
+        (d->flags & DATAGROUP_FLAG_ASSIGNED) ? "true" : "false",
+        pn, ph, d->primary_port, d->repl_prefix);
+    if (n < 0 || (size_t)n >= cap) return -1;
+    size_t off = (size_t)n;
+    for (uint8_t i = 0; i < d->num_followers; i++) {
+        char fn[160], fh[160];
+        (void)json_escape(d->followers[i].node_id, fn, sizeof fn);
+        (void)json_escape(d->followers[i].host, fh, sizeof fh);
+        int m = snprintf(out + off, cap - off, "%s{\"node_id\":\"%s\",\"host\":\"%s\"}",
+                         i ? "," : "", fn, fh);
+        if (m < 0 || off + (size_t)m + 3 >= cap) return -1;
+        off += (size_t)m;
+    }
+    int t = snprintf(out + off, cap - off, "]}\n");
+    if (t < 0 || off + (size_t)t >= cap) return -1;
+    return (int)(off + (size_t)t);
+}
+
+static void handle_datagroups_list(int fd) {
+    uint32_t ids[1024];
+    uint32_t n = 0;
+    picowal_client_list(g_state, PICOHOST_PACK_DATAGROUPS, ids, 1024, &n);
+    char out[16384];
+    size_t off = 0;
+    out[off++] = '[';
+    bool first = true;
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t buf[512];
+        uint32_t got = 0;
+        if (picowal_client_get(g_state, PICOHOST_PACK_DATAGROUPS, ids[i],
+                               buf, sizeof buf, &got) != PICOWAL_API_OK)
+            continue;
+        datagroup_t d;
+        if (datagroup_decode(buf, got, &d) != 0) continue;
+        char one[2048];
+        if (datagroup_to_json(&d, one, sizeof one) < 0) continue;
+        size_t ol = strlen(one);
+        if (ol && one[ol - 1] == '\n') ol--;
+        if (off + ol + 3 > sizeof out) break;
+        if (!first) out[off++] = ',';
+        first = false;
+        memcpy(out + off, one, ol);
+        off += ol;
+    }
+    if (off + 3 > sizeof out) { send_500(fd, "datagroup json overflow"); return; }
+    out[off++] = ']';
+    out[off++] = '\n';
+    out[off] = '\0';
+    send_json(fd, 200, "OK", out);
+}
+
+static void handle_datagroup_get(int fd, const char *name) {
+    uint32_t cid = datagroup_card_id(name);
+    uint8_t buf[512];
+    uint32_t got = 0;
+    picowal_api_status_t st = picowal_client_get(g_state, PICOHOST_PACK_DATAGROUPS,
+                                                 cid, buf, sizeof buf, &got);
+    if (st == PICOWAL_API_NOT_FOUND) { send_404(fd); return; }
+    if (st != PICOWAL_API_OK) { send_500(fd, "get datagroup"); return; }
+    datagroup_t d;
+    if (datagroup_decode(buf, got, &d) != 0 || strcmp(d.group, name) != 0) {
+        send_500(fd, "decode datagroup");
+        return;
+    }
+    char out[2048];
+    if (datagroup_to_json(&d, out, sizeof out) < 0) { send_500(fd, "datagroup json"); return; }
+    send_json(fd, 200, "OK", out);
 }
 
 /* ------------------------------------------------------------------ */
@@ -356,6 +715,22 @@ static void dispatch_conn(int fd) {
         handle_capsules_list(fd);
         return;
     }
+    if (strcmp(r.method, "GET") == 0 && strcmp(r.path, "/placements") == 0) {
+        handle_placements_list(fd);
+        return;
+    }
+    if (strcmp(r.method, "GET") == 0 && strcmp(r.path, "/datagroups") == 0) {
+        handle_datagroups_list(fd);
+        return;
+    }
+    if (strcmp(r.method, "GET") == 0 && strcmp(r.path, "/nodes") == 0) {
+        handle_nodes_list(fd);
+        return;
+    }
+    if (strcmp(r.method, "GET") == 0 && strcmp(r.path, "/cluster") == 0) {
+        handle_cluster_status(fd);
+        return;
+    }
 
     /* /capsules/<name> */
     const char *prefix = "/capsules/";
@@ -364,15 +739,59 @@ static void dispatch_conn(int fd) {
         const char *name = r.path + plen;
         if (strchr(name, '/')) { send_404(fd); return; }
         /* Bounds check name length and characters. */
-        capsule_t tmp = {0};
         if (strlen(name) > CAPSULE_NAME_MAX) { send_400(fd, "name too long"); return; }
-        strcpy(tmp.name, name);
         if (!*name || strspn(name, "abcdefghijklmnopqrstuvwxyz0123456789-") != strlen(name)) {
             send_400(fd, "bad name"); return;
         }
         if (strcmp(r.method, "GET")    == 0) { handle_capsule_get(fd, name);    return; }
         if (strcmp(r.method, "PUT")    == 0) { handle_capsule_put(fd, name, body, blen); return; }
         if (strcmp(r.method, "DELETE") == 0) { handle_capsule_delete(fd, name); return; }
+        send_text(fd, 405, "Method Not Allowed", "method not allowed\n");
+        return;
+    }
+
+    prefix = "/placements/";
+    plen = strlen(prefix);
+    if (strncmp(r.path, prefix, plen) == 0 && r.path[plen]) {
+        const char *name = r.path + plen;
+        if (strchr(name, '/')) { send_404(fd); return; }
+        if (strlen(name) > CAPSULE_NAME_MAX ||
+            !*name ||
+            strspn(name, "abcdefghijklmnopqrstuvwxyz0123456789-") != strlen(name)) {
+            send_400(fd, "bad name");
+            return;
+        }
+        if (strcmp(r.method, "GET") == 0) {
+            handle_placement_get(fd, name);
+            return;
+        }
+        if (strcmp(r.method, "PUT") == 0) {
+            handle_placement_put(fd, name, body, blen);
+            return;
+        }
+        if (strcmp(r.method, "DELETE") == 0) {
+            handle_placement_delete(fd, name);
+            return;
+        }
+        send_text(fd, 405, "Method Not Allowed", "method not allowed\n");
+        return;
+    }
+
+    prefix = "/datagroups/";
+    plen = strlen(prefix);
+    if (strncmp(r.path, prefix, plen) == 0 && r.path[plen]) {
+        const char *name = r.path + plen;
+        if (strchr(name, '/')) { send_404(fd); return; }
+        if (strlen(name) > CAPSULE_NAME_MAX ||
+            !*name ||
+            strspn(name, "abcdefghijklmnopqrstuvwxyz0123456789-") != strlen(name)) {
+            send_400(fd, "bad name");
+            return;
+        }
+        if (strcmp(r.method, "GET") == 0) {
+            handle_datagroup_get(fd, name);
+            return;
+        }
         send_text(fd, 405, "Method Not Allowed", "method not allowed\n");
         return;
     }
@@ -417,11 +836,11 @@ static void *control_thread(void *arg) {
 /* Start / stop                                                       */
 /* ------------------------------------------------------------------ */
 
-int picohost_control_start(picowal_t *h, const char *sock_path) {
-    if (!h || !sock_path) return -1;
+int picohost_control_start(picowal_client_t *state, const char *sock_path) {
+    if (!state || !sock_path) return -1;
     if (strlen(sock_path) >= sizeof g_sock_path) return -1;
     strcpy(g_sock_path, sock_path);
-    g_state = h;
+    g_state = state;
 
     /* Best-effort directory create. */
     char dir[256];

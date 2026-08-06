@@ -31,8 +31,11 @@ echo '=== ls shows both ==='
 ./bin/picoctl --artifact-root /tmp/arts artifact ls | sort
 
 echo '=== capsule can reference artifact wwwroot ==='
-rm -f /tmp/pk.db /tmp/pk.sock
-./bin/picohost --data /tmp/pk.db --sock /tmp/pk.sock >/tmp/pk.log 2>&1 &
+rm -f /tmp/pk.db /tmp/pk.db.node-id /tmp/pk.sock /tmp/pk.state.sock
+./bin/picowald --data /tmp/pk.db --sock /tmp/pk.state.sock >/tmp/pk-wald.log 2>&1 &
+PW=$!
+sleep 1
+./bin/picohost --state-sock /tmp/pk.state.sock --data /tmp/pk.db --sock /tmp/pk.sock >/tmp/pk.log 2>&1 &
 PK=$!
 sleep 1
 ./bin/picoctl --sock /tmp/pk.sock capsules apply web \
@@ -41,6 +44,8 @@ sleep 1
 ./bin/picoctl --sock /tmp/pk.sock capsules get web
 kill $PK 2>/dev/null
 wait $PK 2>/dev/null || true
+kill $PW 2>/dev/null
+wait $PW 2>/dev/null || true
 
 echo '=== rm ==='
 ./bin/picoctl --artifact-root /tmp/arts artifact rm $DIGEST

@@ -30,6 +30,7 @@
 #include <unistd.h>
 
 #include "capsule.h"
+#include "placement.h"
 
 #define PICOCTL_DEFAULT_SOCK "/run/picocluster/api.sock"
 
@@ -172,6 +173,165 @@ static int cmd_rm(const char *endpoint, int use_url, const char *name) {
     return 0;
 }
 
+static int cmd_placement_ls(const char *endpoint, int use_url) {
+    char body[65536];
+    size_t bl = 0;
+    int code = do_req(endpoint, use_url, "GET", "/placements", NULL, 0,
+                      body, sizeof body, &bl);
+    if (code != 200) {
+        fprintf(stderr, "picoctl: HTTP %d: %s", code, body);
+        return 1;
+    }
+    fputs(body, stdout);
+    return 0;
+}
+
+static int cmd_datagroup_ls(const char *endpoint, int use_url) {
+    char body[65536];
+    size_t bl = 0;
+    int code = do_req(endpoint, use_url, "GET", "/datagroups", NULL, 0,
+                      body, sizeof body, &bl);
+    if (code != 200) { fprintf(stderr, "picoctl: HTTP %d: %s", code, body); return 1; }
+    fputs(body, stdout);
+    return 0;
+}
+
+static int cmd_datagroup_get(const char *endpoint, int use_url, const char *name) {
+    char path[320];
+    snprintf(path, sizeof path, "/datagroups/%s", name);
+    char body[8192];
+    size_t bl = 0;
+    int code = do_req(endpoint, use_url, "GET", path, NULL, 0, body, sizeof body, &bl);
+    if (code == 404) {
+        fprintf(stderr, "picoctl: no data-group assignment for: %s\n", name);
+        return 1;
+    }
+    if (code != 200) { fprintf(stderr, "picoctl: HTTP %d: %s", code, body); return 1; }
+    fputs(body, stdout);
+    return 0;
+}
+
+static int cmd_placement_get(const char *endpoint, int use_url,
+                             const char *name) {
+    char path[320];
+    snprintf(path, sizeof path, "/placements/%s", name);
+    char body[8192];
+    size_t bl = 0;
+    int code = do_req(endpoint, use_url, "GET", path, NULL, 0,
+                      body, sizeof body, &bl);
+    if (code == 404) {
+        fprintf(stderr, "picoctl: no placement for capsule: %s\n", name);
+        return 1;
+    }
+    if (code != 200) {
+        fprintf(stderr, "picoctl: HTTP %d: %s", code, body);
+        return 1;
+    }
+    fputs(body, stdout);
+    return 0;
+}
+
+static int cmd_placement_rm(const char *endpoint, int use_url,
+                            const char *name) {
+    char path[320];
+    snprintf(path, sizeof path, "/placements/%s", name);
+    char body[1024];
+    size_t bl = 0;
+    int code = do_req(endpoint, use_url, "DELETE", path, NULL, 0,
+                      body, sizeof body, &bl);
+    if (code == 404) {
+        fprintf(stderr, "picoctl: no placement for capsule: %s\n", name);
+        return 1;
+    }
+    if (code != 200) {
+        fprintf(stderr, "picoctl: HTTP %d: %s", code, body);
+        return 1;
+    }
+    fputs(body, stdout);
+    return 0;
+}
+
+static int cmd_placement_apply(const char *endpoint, int use_url,
+                               int argc, char **argv) {
+    if (argc < 1) {
+        fprintf(stderr, "picoctl: placement apply needs NAME\n");
+        return 2;
+    }
+    placement_t p = {0};
+    if (strlen(argv[0]) >= sizeof p.capsule) {
+        fprintf(stderr, "picoctl: capsule name too long\n");
+        return 2;
+    }
+    strcpy(p.capsule, argv[0]);
+
+    static const struct option longs[] = {
+        {"target", required_argument, 0, 't'},
+        {0,0,0,0},
+    };
+    int new_argc = argc + 1;
+    char **new_argv = calloc((size_t)new_argc + 1, sizeof *new_argv);
+    if (!new_argv) return 1;
+    new_argv[0] = (char *)"picoctl-placement-apply";
+    for (int i = 0; i < argc; i++) new_argv[i + 1] = argv[i];
+
+    optind = 1;
+    int opt;
+    while ((opt = getopt_long(new_argc, new_argv, "", longs, NULL)) != -1) {
+        if (opt != 't') {
+            free(new_argv);
+            return 2;
+        }
+        if (p.num_targets >= PLACEMENT_TARGETS_MAX) {
+            fprintf(stderr, "picoctl: too many placement targets\n");
+            free(new_argv);
+            return 2;
+        }
+        const char *eq = strchr(optarg, '=');
+        if (!eq || eq == optarg || !eq[1]) {
+            fprintf(stderr, "picoctl: target must be NODE=HOST\n");
+            free(new_argv);
+            return 2;
+        }
+        placement_target_t *target = &p.targets[p.num_targets];
+        size_t node_len = (size_t)(eq - optarg);
+        size_t host_len = strlen(eq + 1);
+        if (node_len > PLACEMENT_NODE_MAX || host_len > PLACEMENT_HOST_MAX) {
+            fprintf(stderr, "picoctl: placement target too long\n");
+            free(new_argv);
+            return 2;
+        }
+        memcpy(target->node_id, optarg, node_len);
+        target->node_id[node_len] = '\0';
+        strcpy(target->host, eq + 1);
+        p.num_targets++;
+    }
+    free(new_argv);
+
+    const char *err = placement_validate(&p);
+    if (err) {
+        fprintf(stderr, "picoctl: invalid placement: %s\n", err);
+        return 2;
+    }
+    uint8_t enc[4096];
+    size_t enc_len = 0;
+    if (placement_encode(&p, enc, sizeof enc, &enc_len) != 0) {
+        fprintf(stderr, "picoctl: placement encode failed\n");
+        return 1;
+    }
+    char path[320];
+    snprintf(path, sizeof path, "/placements/%s", p.capsule);
+    char body[8192];
+    size_t bl = 0;
+    int code = do_req(endpoint, use_url, "PUT", path, enc, enc_len,
+                      body, sizeof body, &bl);
+    if (code != 200 && code != 201) {
+        fprintf(stderr, "picoctl: HTTP %d: %s", code, body);
+        return 1;
+    }
+    fputs(body, stdout);
+    return 0;
+}
+
 /* parse PROTO:PORT[:HOST] */
 static int parse_listener(const char *spec, capsule_listener_t *out) {
     const char *colon1 = strchr(spec, ':');
@@ -262,6 +422,7 @@ static int cmd_apply(const char *endpoint, int use_url, int argc, char **argv) {
         {"resume-hook",   required_argument, 0, 1005},
         {"bundle",        required_argument, 0, 1006},
         {"rootfs",        required_argument, 0, 1007},
+        {"kind",          required_argument, 0, 1008},
         {0,0,0,0},
     };
 
@@ -316,6 +477,11 @@ static int cmd_apply(const char *endpoint, int use_url, int argc, char **argv) {
         case 1007:
             if (strlen(optarg) > CAPSULE_PATH_MAX) { fprintf(stderr, "rootfs too long\n"); free(new_argv); return 2; }
             strcpy(c.rootfs, optarg); break;
+        case 1008:
+            if (strcmp(optarg, "picoweb") == 0) c.kind = CAPSULE_KIND_PICOWEB;
+            else if (strcmp(optarg, "generic") == 0) c.kind = CAPSULE_KIND_GENERIC;
+            else { fprintf(stderr, "picoctl: --kind must be 'generic' or 'picoweb'\n"); free(new_argv); return 2; }
+            break;
         case 'p':
             if (c.num_listeners >= CAPSULE_LISTENERS_MAX) {
                 fprintf(stderr, "too many --port specs\n"); free(new_argv); return 2;
@@ -515,6 +681,32 @@ static int cmd_artifact_rm(const char *root, const char *digest) {
     return 0;
 }
 
+static int cmd_nodes_ls(const char *endpoint, int use_url) {
+    char body[65536];
+    size_t bl = 0;
+    int code = do_req(endpoint, use_url, "GET", "/nodes", NULL, 0,
+                      body, sizeof body, &bl);
+    if (code != 200) {
+        fprintf(stderr, "picoctl: HTTP %d: %s", code, body);
+        return 1;
+    }
+    fputs(body, stdout);
+    return 0;
+}
+
+static int cmd_cluster_status(const char *endpoint, int use_url) {
+    char body[65536];
+    size_t bl = 0;
+    int code = do_req(endpoint, use_url, "GET", "/cluster", NULL, 0,
+                      body, sizeof body, &bl);
+    if (code != 200) {
+        fprintf(stderr, "picoctl: HTTP %d: %s", code, body);
+        return 1;
+    }
+    fputs(body, stdout);
+    return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* help                                                                */
 /* ------------------------------------------------------------------ */
@@ -533,8 +725,28 @@ static void print_help(FILE *f) {
         "         [--volume PATH] [--disabled]\n"
         "         [--cpu-millis N] [--memory-bytes N] [--storage-bytes N]\n"
         "         [--needs LIST] [--quiesce-hook PATH] [--resume-hook PATH]\n"
-        "         [--bundle ZIP --rootfs DIR]\n"
+        "         [--bundle ZIP --rootfs DIR] [--kind generic|picoweb]\n"
         "         [--port PROTO:PORT[:HOST[:BIND_PORT]]]...\n"
+        "         (--kind picoweb launches picoweb's real CLI: positional\n"
+        "          PORT/WWWROOT + picowal/replication/fence flags; a picoweb\n"
+        "          capsule with a volume + placement is auto-clustered by the\n"
+        "          control plane into a fenced primary + read-only followers)\n"
+        "\n"
+        "  picoctl [--sock PATH|--url http://HOST:PORT] placements ls\n"
+        "  picoctl [--sock PATH|--url http://HOST:PORT] placements get NAME\n"
+        "  picoctl [--sock PATH|--url http://HOST:PORT] placements rm NAME\n"
+        "  picoctl [--sock PATH|--url http://HOST:PORT] placements apply NAME\n"
+        "         [--target NODE=HOST]...\n"
+        "\n"
+        "  picoctl [--sock PATH|--url http://HOST:PORT] datagroups ls\n"
+        "  picoctl [--sock PATH|--url http://HOST:PORT] datagroups get NAME\n"
+        "         (committed data-group assignment: epoch, primary, followers —\n"
+        "          managed by the control plane, read-only here)\n"
+        "\n"
+        "  picoctl [--sock PATH|--url http://HOST:PORT] nodes ls\n"
+        "         (local gossip membership: addresses, state, age, bootstrap owner)\n"
+        "  picoctl [--sock PATH|--url http://HOST:PORT] cluster status\n"
+        "         (replication: role, term, leader, quorum, committed membership)\n"
         "\n"
         "  picoctl [--artifact-root PATH] artifact push DIR\n"
         "  picoctl [--artifact-root PATH] artifact ls\n"
@@ -592,6 +804,49 @@ int main(int argc, char **argv) {
         }
         if (strcmp(sub, "apply") == 0) return cmd_apply(endpoint, use_url, argc - i, argv + i);
         fprintf(stderr, "picoctl: unknown subcommand: capsules %s\n", sub);
+        return 2;
+    }
+    if (strcmp(cmd, "placements") == 0) {
+        if (i >= argc) { print_help(stderr); return 2; }
+        const char *sub = argv[i++];
+        if (strcmp(sub, "ls") == 0)
+            return cmd_placement_ls(endpoint, use_url);
+        if (strcmp(sub, "get") == 0) {
+            if (i >= argc) { print_help(stderr); return 2; }
+            return cmd_placement_get(endpoint, use_url, argv[i]);
+        }
+        if (strcmp(sub, "rm") == 0) {
+            if (i >= argc) { print_help(stderr); return 2; }
+            return cmd_placement_rm(endpoint, use_url, argv[i]);
+        }
+        if (strcmp(sub, "apply") == 0)
+            return cmd_placement_apply(endpoint, use_url, argc - i, argv + i);
+        fprintf(stderr, "picoctl: unknown subcommand: placements %s\n", sub);
+        return 2;
+    }
+    if (strcmp(cmd, "datagroups") == 0) {
+        if (i >= argc) { print_help(stderr); return 2; }
+        const char *sub = argv[i++];
+        if (strcmp(sub, "ls") == 0) return cmd_datagroup_ls(endpoint, use_url);
+        if (strcmp(sub, "get") == 0) {
+            if (i >= argc) { print_help(stderr); return 2; }
+            return cmd_datagroup_get(endpoint, use_url, argv[i]);
+        }
+        fprintf(stderr, "picoctl: unknown subcommand: datagroups %s\n", sub);
+        return 2;
+    }
+    if (strcmp(cmd, "nodes") == 0) {
+        if (i >= argc) { print_help(stderr); return 2; }
+        const char *sub = argv[i++];
+        if (strcmp(sub, "ls") == 0) return cmd_nodes_ls(endpoint, use_url);
+        fprintf(stderr, "picoctl: unknown subcommand: nodes %s\n", sub);
+        return 2;
+    }
+    if (strcmp(cmd, "cluster") == 0) {
+        if (i >= argc) { print_help(stderr); return 2; }
+        const char *sub = argv[i++];
+        if (strcmp(sub, "status") == 0) return cmd_cluster_status(endpoint, use_url);
+        fprintf(stderr, "picoctl: unknown subcommand: cluster %s\n", sub);
         return 2;
     }
     if (strcmp(cmd, "artifact") == 0) {

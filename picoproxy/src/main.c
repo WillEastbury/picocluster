@@ -7,11 +7,12 @@
  * header otherwise), looks up the destination capsule in the
  * picowald-backed routing table, then splice()s bytes both ways.
  *
- * Routing table is built by reading capsule cards from state.db
- * via libpicowal.a (same pack/format picohost writes). Refreshed
- * every REFRESH_MS, or on SIGHUP. Per-connection lookups take a
- * snapshot pointer via an rwlock; the refresher swaps pointers
- * under the write lock and frees the old table after a grace.
+ * Routing table is built by reading capsule cards through picowald's
+ * Unix-domain state API (libpicowal.a's picowal_client_*, same
+ * pack/format picohost writes) — picoproxy never opens state.db
+ * itself. Refreshed every REFRESH_MS, or on SIGHUP. Per-connection
+ * lookups take a snapshot pointer via an rwlock; the refresher swaps
+ * pointers under the write lock and frees the old table after a grace.
  *
  * Each listener is one accept thread. Each connection is handled
  * by a short-lived worker thread (POSIX detach). Splice loop uses
@@ -22,7 +23,11 @@
  */
 
 #include "picowald.h"
+#include "picowal_client.h"
 #include "capsule.h"
+#include "node_identity.h"
+#include "datagroup.h"
+#include "placement.h"
 #include "picohost.h"
 #include "tls_offload.h"
 
@@ -31,6 +36,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -66,7 +72,7 @@ typedef struct {
     char     host[128];
     char     bind_host[64];     /* "" = any/route default */
     uint16_t bind_port;
-    char     upstream_host[128]; /* "" = 127.0.0.1 */
+    char     upstream_host[PLACEMENT_HOST_MAX + 1]; /* "" = 127.0.0.1 */
     uint16_t upstream_port;
     uint8_t  proto;              /* capsule proto */
 } route_t;
@@ -84,7 +90,7 @@ typedef struct {
     char     control_sock[256];  /* only for PX_CONTROL */
 } listener_t;
 
-static picowal_t        *g_wal;
+static picowal_client_t  *g_state;
 static const char       *g_data_path;
 static listener_t        g_listeners[MAX_LISTENERS];
 static int               g_nlisteners;
@@ -92,6 +98,7 @@ static pthread_rwlock_t  g_table_lock = PTHREAD_RWLOCK_INITIALIZER;
 static route_table_t    *g_active_table;
 static volatile sig_atomic_t g_stop;
 static volatile sig_atomic_t g_reload;
+static char g_node_id[PLACEMENT_NODE_MAX + 1];
 
 static void on_signal(int s) {
     if (s == SIGHUP) g_reload = 1;
@@ -111,28 +118,71 @@ static void logmsg(const char *fmt, ...) {
 /* ---------- routing table build from picowald cards ---------- */
 
 static route_table_t *table_build(void) {
-    /* Reopen picowal so we see any new cards written by picohost since
-     * our last open. (kv_file builds the in-memory index at open and
-     * does not invalidate it on external writes.) */
-    if (g_wal) picowal_close(g_wal);
-    g_wal = picowal_open(g_data_path);
-    if (!g_wal) { logmsg("reopen %s: %s", g_data_path, strerror(errno)); return NULL; }
-
     route_table_t *t = calloc(1, sizeof *t);
     if (!t) return NULL;
 
-    /* List cards in the capsules pack. */
+    /* List cards in the capsules pack. picowald always answers with
+     * its current view, so there is no reopen/reconnect dance here
+     * (unlike the old in-process kv_file index, which had to be
+     * rebuilt to see writes from other processes). */
     uint32_t ids[512];
-    int n = picowal_list(g_wal, PICOHOST_PACK_CAPSULES, ids, 512);
-    if (n < 0) n = 0;
+    uint32_t n = 0;
+    picowal_client_list(g_state, PICOHOST_PACK_CAPSULES, ids, 512, &n);
 
-    for (int i = 0; i < n && t->count < MAX_ROUTES; i++) {
+    for (uint32_t i = 0; i < n && t->count < MAX_ROUTES; i++) {
         uint8_t buf[2048];
         uint32_t len = 0;
-        if (picowal_get(g_wal, PICOHOST_PACK_CAPSULES, ids[i], buf, sizeof buf, &len) != 0) continue;
+        if (picowal_client_get(g_state, PICOHOST_PACK_CAPSULES, ids[i],
+                               buf, sizeof buf, &len) != PICOWAL_API_OK) continue;
         capsule_t c;
         if (capsule_decode(buf, (size_t)len, &c) != 0) continue;
         if (!(c.flags & CAPSULE_FLAG_ENABLED)) continue;
+
+        char upstream_host[PLACEMENT_HOST_MAX + 1] = {0};
+        uint8_t placement_buf[4096];
+        uint32_t placement_len = 0;
+        picowal_api_status_t placement_status =
+            picowal_client_get(g_state, PICOHOST_PACK_PLACEMENTS, ids[i],
+                               placement_buf, sizeof placement_buf, &placement_len);
+        if (placement_status == PICOWAL_API_OK) {
+            placement_t placement;
+            if (placement_decode(placement_buf, placement_len, &placement) != 0 ||
+                strcmp(placement.capsule, c.name) != 0) {
+                logmsg("invalid placement for capsule %s", c.name);
+                continue;
+            }
+            const placement_target_t *target =
+                placement_select_target(&placement, g_node_id);
+            if (!target) continue;
+            if (strcmp(target->node_id, g_node_id) != 0)
+                strcpy(upstream_host, target->host);
+        } else if (placement_status != PICOWAL_API_NOT_FOUND) {
+            logmsg("placement read failed for capsule %s", c.name);
+            continue;
+        }
+
+        /* Clustered picoweb (a committed data-group assignment exists):
+         * a follower's local instance is read-only, so route ALL traffic
+         * for this capsule to the CURRENT PRIMARY (writes must land there;
+         * reads are served consistently too). On a primary change the
+         * next refresh re-points here. Local primary => 127.0.0.1. */
+        uint8_t dg_buf[512];
+        uint32_t dg_len = 0;
+        if (picowal_client_get(g_state, PICO_PACK_DATAGROUPS, ids[i],
+                               dg_buf, sizeof dg_buf, &dg_len) == PICOWAL_API_OK) {
+            datagroup_t dg;
+            if (datagroup_decode(dg_buf, dg_len, &dg) == 0 &&
+                strcmp(dg.group, c.name) == 0 &&
+                (dg.flags & DATAGROUP_FLAG_ASSIGNED)) {
+                if (strcmp(dg.primary_node, g_node_id) == 0)
+                    upstream_host[0] = '\0';              /* primary is local */
+                else {
+                    size_t hl = strnlen(dg.primary_host, sizeof upstream_host - 1);
+                    memcpy(upstream_host, dg.primary_host, hl);
+                    upstream_host[hl] = '\0';
+                }
+            }
+        }
 
         for (size_t L = 0; L < c.num_listeners && t->count < MAX_ROUTES; L++) {
             capsule_listener_t *ln = &c.listeners[L];
@@ -148,7 +198,7 @@ static route_table_t *table_build(void) {
                 for (size_t k = 0; k < hl; k++) r->host[k] = (char)tolower((unsigned char)ln->host[k]);
                 r->host[hl] = 0;
             }
-            r->upstream_host[0] = 0;              /* always 127.0.0.1 for capsules */
+            strcpy(r->upstream_host, upstream_host);
             r->upstream_port = ln->port;
             r->proto = ln->proto;
         }
@@ -380,16 +430,32 @@ static void shuttle(int c, int u) {
     close(pcu[0]); close(pcu[1]); close(puc[0]); close(puc[1]);
 }
 
-static int connect_upstream_tcp(uint16_t port) {
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    int yes = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof yes);
-    struct sockaddr_in sa = {0};
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(port);
-    sa.sin_addr.s_addr = htonl(0x7F000001);
-    if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) { close(fd); return -1; }
+static int connect_upstream(const char *host, uint16_t port, int socktype) {
+    char port_buf[16];
+    snprintf(port_buf, sizeof port_buf, "%u", port);
+    struct addrinfo hints = {0};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = socktype;
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host && host[0] ? host : "127.0.0.1",
+                    port_buf, &hints, &res) != 0) {
+        errno = EHOSTUNREACH;
+        return -1;
+    }
+    int fd = -1;
+    for (struct addrinfo *it = res; it; it = it->ai_next) {
+        fd = socket(it->ai_family, it->ai_socktype | SOCK_CLOEXEC,
+                    it->ai_protocol);
+        if (fd < 0) continue;
+        if (socktype == SOCK_STREAM) {
+            int yes = 1;
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof yes);
+        }
+        if (connect(fd, it->ai_addr, it->ai_addrlen) == 0) break;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
     return fd;
 }
 
@@ -471,11 +537,13 @@ static void *conn_worker(void *arg) {
         route_table_t *t = table_acquire();
         const route_t *r = route_lookup_l4(t, PX_TCP, w.bind_host, w.port);
         uint16_t up = r ? r->upstream_port : 0;
+        char up_host[PLACEMENT_HOST_MAX + 1] = {0};
+        if (r) strcpy(up_host, r->upstream_host);
         table_release(t);
         if (!up) { logmsg("no tcp route bind=%s:%u", w.bind_host[0] ? w.bind_host : "*", w.port); close(w.fd); return NULL; }
-        int u = connect_upstream_tcp(up);
-        if (u < 0) { logmsg("tcp upstream connect failed -> 127.0.0.1:%u", up); close(w.fd); return NULL; }
-        logmsg("tcp %s:%u -> 127.0.0.1:%u", w.bind_host[0] ? w.bind_host : "*", w.port, up);
+        int u = connect_upstream(up_host, up, SOCK_STREAM);
+        if (u < 0) { logmsg("tcp upstream connect failed -> %s:%u", up_host[0] ? up_host : "127.0.0.1", up); close(w.fd); return NULL; }
+        logmsg("tcp %s:%u -> %s:%u", w.bind_host[0] ? w.bind_host : "*", w.port, up_host[0] ? up_host : "127.0.0.1", up);
         shuttle(w.fd, u);
         close(w.fd); close(u);
         return NULL;
@@ -498,19 +566,21 @@ static void *conn_worker(void *arg) {
         return NULL;
     }
     uint16_t up = r->upstream_port;
+    char up_host[PLACEMENT_HOST_MAX + 1] = {0};
+    strcpy(up_host, r->upstream_host);
     table_release(t);
 
-    int u = connect_upstream_tcp(up);
-    if (u < 0) { logmsg("upstream connect failed host=%s -> 127.0.0.1:%u", host, up); close(w.fd); return NULL; }
+    int u = connect_upstream(up_host, up, SOCK_STREAM);
+    if (u < 0) { logmsg("upstream connect failed host=%s -> %s:%u", host, up_host[0] ? up_host : "127.0.0.1", up); close(w.fd); return NULL; }
 
     int yes = 1;
     setsockopt(w.fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof yes);
 
     if (w.kind == PX_TLS_OFFLOAD) {
-        logmsg("offload host=%s -> 127.0.0.1:%u", host, up);
+        logmsg("offload host=%s -> %s:%u", host, up_host[0] ? up_host : "127.0.0.1", up);
         tls_offload_handle(w.fd, u, host);
     } else {
-        logmsg("route host=%s -> 127.0.0.1:%u", host, up);
+        logmsg("route host=%s -> %s:%u", host, up_host[0] ? up_host : "127.0.0.1", up);
         shuttle(w.fd, u);
     }
     close(w.fd); close(u);
@@ -566,16 +636,14 @@ static void *udp_thread(void *arg) {
             route_table_t *t = table_acquire();
             const route_t *r = route_lookup_l4(t, PX_UDP, L->bind_host, L->port);
             uint16_t up = r ? r->upstream_port : 0;
+            char up_host[PLACEMENT_HOST_MAX + 1] = {0};
+            if (r) strcpy(up_host, r->upstream_host);
             table_release(t);
             if (!up) { logmsg("no udp route bind=%s:%u", L->bind_host[0] ? L->bind_host : "*", L->port); continue; }
 
-            int u = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+            int u = connect_upstream(up_host, up, SOCK_DGRAM);
             if (u < 0) continue;
-            struct sockaddr_in usa = {0};
-            usa.sin_family = AF_INET;
-            usa.sin_port = htons(up);
-            usa.sin_addr.s_addr = htonl(0x7F000001);
-            if (sendto(u, buf, (size_t)n, 0, (struct sockaddr *)&usa, sizeof usa) == n) {
+            if (send(u, buf, (size_t)n, 0) == n) {
                 struct pollfd upfd = { .fd = u, .events = POLLIN };
                 if (poll(&upfd, 1, 250) > 0 && (upfd.revents & POLLIN)) {
                     ssize_t rn = recv(u, buf, sizeof buf, 0);
@@ -604,11 +672,17 @@ static void *refresh_thread(void *arg) { (void)arg;
 
 static void usage(void) {
     fprintf(stderr,
-        "usage: picoproxy --data <state.db> [--http PORT] [--tls PORT]\n"
+        "usage: picoproxy --state-sock <sock> [--http PORT] [--tls PORT]\n"
+        "                 [--node-id ID]\n"
         "                 [--tls-offload PORT --certs-dir DIR]\n"
         "                 [--tcp [HOST:]PORT] [--udp [HOST:]PORT]\n"
         "                 [--control 127.0.0.1:PORT=SOCK]\n"
-        "  --data            path to picowald state.db (read-only)\n"
+        "  --state-sock      picowald's Unix-domain state API socket\n"
+        "                    (default: /run/picocluster/state.sock)\n"
+        "  --data            deprecated alias: no longer opens a file —\n"
+        "                    only used to derive <PATH>.node-id when\n"
+        "                    --node-id is not given\n"
+        "  --node-id         node identity (default: persisted beside --data)\n"
         "  --http PORT       listen for plaintext HTTP, route by Host:\n"
         "  --tls PORT        listen for TLS, route by SNI (passthrough)\n"
         "  --tls-offload PORT  terminate TLS using metalserver engine\n"
@@ -636,10 +710,14 @@ static int add_listener(int kind, const char *spec, const char *control_sock) {
 
 int main(int argc, char **argv) {
     const char *data = "/var/lib/picocluster/state.db";
+    const char *state_sock = PICOWALD_STATE_SOCK_DEFAULT;
     const char *certs_dir = NULL;
+    const char *node_id_override = NULL;
     int want_offload = 0;
     static struct option opts[] = {
         { "data",        required_argument, 0, 'd' },
+        { "state-sock",  required_argument, 0, 's' },
+        { "node-id",     required_argument, 0, 'n' },
         { "http",        required_argument, 0, 'H' },
         { "tls",         required_argument, 0, 'T' },
         { "tls-offload", required_argument, 0, 'O' },
@@ -651,9 +729,11 @@ int main(int argc, char **argv) {
         { 0,0,0,0 }
     };
     int c;
-    while ((c = getopt_long(argc, argv, "d:H:T:O:C:P:U:A:h", opts, NULL)) != -1) {
+    while ((c = getopt_long(argc, argv, "d:s:n:H:T:O:C:P:U:A:h", opts, NULL)) != -1) {
         switch (c) {
             case 'd': data = optarg; break;
+            case 's': state_sock = optarg; break;
+            case 'n': node_id_override = optarg; break;
             case 'H': if (add_listener(PX_HTTP, optarg, NULL) != 0) { usage(); return 2; } break;
             case 'T': if (add_listener(PX_TLS, optarg, NULL) != 0) { usage(); return 2; } break;
             case 'O': if (add_listener(PX_TLS_OFFLOAD, optarg, NULL) != 0) { usage(); return 2; } want_offload = 1; break;
@@ -693,12 +773,16 @@ int main(int argc, char **argv) {
     sigaction(SIGINT, &sa, NULL); sigaction(SIGTERM, &sa, NULL); sigaction(SIGHUP, &sa, NULL);
 
     g_data_path = data;
-    g_wal = picowal_open(data);
-    if (!g_wal) { logmsg("open %s: %s", data, strerror(errno)); return 1; }
+    if (pico_node_id_resolve(data, node_id_override, g_node_id) != 0) {
+        logmsg("node identity: %s", strerror(errno));
+        return 1;
+    }
+    g_state = picowal_client_connect(state_sock);
+    if (!g_state) { logmsg("connect state API %s: %s", state_sock, strerror(errno)); return 1; }
 
     g_active_table = table_build();
     if (!g_active_table) { logmsg("table_build failed"); return 1; }
-    logmsg("initial routes: %zu", g_active_table->count);
+    logmsg("node=%s initial routes: %zu", g_node_id, g_active_table->count);
 
     pthread_t ths[MAX_LISTENERS + 1];
     int nth = 0;
@@ -716,6 +800,6 @@ int main(int argc, char **argv) {
     logmsg("shutdown");
     for (int i = 0; i < nth; i++) pthread_join(ths[i], NULL);
     table_release(g_active_table);
-    picowal_close(g_wal);
+    picowal_client_close(g_state);
     return 0;
 }

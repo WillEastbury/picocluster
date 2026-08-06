@@ -12,10 +12,11 @@ LDLIBS  ?=
 BIN_DIR ?= $(CURDIR)/../bin
 OBJ_DIR := obj
 
-SRC := src/main.c ../picohost/src/capsule.c
+SRC := src/main.c ../picohost/src/capsule.c ../picohost/src/placement.c
 OBJ := \
 	$(OBJ_DIR)/src/main.o \
-	$(OBJ_DIR)/picohost/capsule.o
+	$(OBJ_DIR)/picohost/capsule.o \
+	$(OBJ_DIR)/picohost/placement.o
 
 BIN := $(BIN_DIR)/picoctl
 
@@ -32,6 +33,10 @@ $(OBJ_DIR)/src/main.o: src/main.c | $(OBJ_DIR)
 	$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
 
 $(OBJ_DIR)/picohost/capsule.o: ../picohost/src/capsule.c | $(OBJ_DIR)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
+
+$(OBJ_DIR)/picohost/placement.o: ../picohost/src/placement.c | $(OBJ_DIR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
 

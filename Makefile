@@ -6,7 +6,9 @@
 #   bin/picohost         (supervisor + control plane)
 #   bin/picopod          (store-only zip rootfs runner, built from ../picopod)
 #   bin/picoctl          (CLI)
-#   lib/libpicowal.a     (in-process picowal for picohost + picoweb api hook)
+#   lib/libpicowal.a     (picowald's in-process KV engine + the
+#                         picowal_client_* Unix-domain state API client
+#                         used by picohost/picoproxy and picoweb's hook)
 #
 # Convention: each component has its own Makefile that honours
 # the standard CC/CFLAGS/LDFLAGS/PREFIX/DESTDIR knobs.

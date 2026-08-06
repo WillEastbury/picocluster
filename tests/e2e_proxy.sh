@@ -6,10 +6,7 @@
 set -e
 cd /mnt/c/source/picocluster
 
-pkill -9 -f picohost  2>/dev/null || true
-pkill -9 -f picoproxy 2>/dev/null || true
-pkill -9 -f tiny_http 2>/dev/null || true
-rm -f /tmp/pk.db /tmp/pk.sock
+rm -f /tmp/pk.db /tmp/pk.db.node-id /tmp/pk.sock /tmp/pk.state.sock
 rm -rf /tmp/pkroot
 mkdir -p /tmp/pkroot /tmp/picocluster-logs
 
@@ -25,10 +22,20 @@ exec /tmp/tiny_http --name beta "$@"
 EOF
 chmod 755 /tmp/cap_alpha.sh /tmp/cap_beta.sh
 
-nohup ./bin/picohost  --data /tmp/pk.db --sock /tmp/pk.sock >/tmp/picohost.log  2>&1 &
-PK=$!; disown; sleep 1
-nohup ./bin/picoproxy --data /tmp/pk.db --http 18888               >/tmp/picoproxy.log 2>&1 &
-PX=$!; disown; sleep 1
+nohup ./bin/picowald --data /tmp/pk.db --sock /tmp/pk.state.sock >/tmp/picowald.log 2>&1 &
+PW=$!; sleep 1
+nohup ./bin/picohost  --state-sock /tmp/pk.state.sock --data /tmp/pk.db --sock /tmp/pk.sock --node-id node-b >/tmp/picohost.log  2>&1 &
+PK=$!; sleep 1
+nohup ./bin/picoproxy --state-sock /tmp/pk.state.sock --data /tmp/pk.db --node-id node-a --http 18888 >/tmp/picoproxy.log 2>&1 &
+PX=$!; sleep 1
+
+cleanup() {
+    kill "$PK" "$PX" 2>/dev/null || true
+    wait "$PK" "$PX" 2>/dev/null || true
+    kill "$PW" 2>/dev/null || true
+    wait "$PW" 2>/dev/null || true
+}
+trap cleanup EXIT
 
 MY_UID=$(id -u); MY_GID=$(id -g)
 [ "$MY_UID" = "0" ] && MY_UID=12000 && MY_GID=12000
@@ -39,6 +46,8 @@ MY_UID=$(id -u); MY_GID=$(id -g)
 ./bin/picoctl --sock /tmp/pk.sock capsules apply beta \
     --uid "$MY_UID" --gid "$MY_GID" --www /tmp/pkroot \
     --exec /tmp/cap_beta.sh  --port http:18102:beta.local
+./bin/picoctl --sock /tmp/pk.sock placements apply alpha --target node-b=localhost
+./bin/picoctl --sock /tmp/pk.sock placements apply beta  --target node-b=localhost
 
 sleep 4
 
@@ -61,12 +70,8 @@ echo "=== curl unknown host (expect connection close, empty body) ==="
 U=$(curl -s -m 6 -H 'Host: nope.local' http://127.0.0.1:18888/ || true)
 [ -z "$U" ] || { echo "FAIL: unknown host got body: $U"; ok=0; }
 
-echo "=== shutdown ==="
-kill $PK $PX 2>/dev/null || true
-wait $PK $PX 2>/dev/null || true
-pkill -9 -f tiny_http 2>/dev/null || true
-
 if [ "$ok" = "1" ]; then echo "=== ALL OK ==="; exit 0; fi
 echo "--- picoproxy log ---"; cat /tmp/picoproxy.log
 echo "--- picohost log ---";  cat /tmp/picohost.log
+echo "--- picowald log ---";  cat /tmp/picowald.log
 exit 1

@@ -122,6 +122,7 @@ const char *capsule_validate(const capsule_t *c) {
     if (!valid_abs_path_or_empty(c->resume_hook,  true)) return "bad resume hook";
     if (c->memory_bytes && c->memory_bytes < CAPSULE_MEMORY_MIN_BYTES)
                                                         return "memory too small";
+    if (c->kind > CAPSULE_KIND_MAX)                    return "bad kind";
     if (c->num_listeners > CAPSULE_LISTENERS_MAX)      return "too many listeners";
     for (uint8_t i = 0; i < c->num_listeners; i++) {
         const capsule_listener_t *l = &c->listeners[i];
@@ -187,7 +188,7 @@ int capsule_encode(const capsule_t *c, uint8_t *buf, size_t cap, size_t *out_len
 
     bool has_ext = c->cpu_millis || c->memory_bytes || c->storage_bytes ||
                    c->needs[0] || c->quiesce_hook[0] || c->resume_hook[0] ||
-                   c->bundle_zip[0] || c->rootfs[0];
+                   c->bundle_zip[0] || c->rootfs[0] || c->kind;
     for (uint8_t i = 0; i < c->num_listeners; i++) {
         if (c->listeners[i].bind_port && c->listeners[i].bind_port != c->listeners[i].port)
             has_ext = true;
@@ -211,6 +212,10 @@ int capsule_encode(const capsule_t *c, uint8_t *buf, size_t cap, size_t *out_len
         if (put_tlv_str(buf, cap, &off, 6, c->resume_hook) != 0) return -1;
         if (put_tlv_str(buf, cap, &off, 7, c->bundle_zip) != 0) return -1;
         if (put_tlv_str(buf, cap, &off, 8, c->rootfs) != 0) return -1;
+        if (c->kind) {
+            uint8_t tmp = c->kind;
+            if (put_tlv(buf, cap, &off, 9, &tmp, 1) != 0) return -1;
+        }
         for (uint8_t i = 0; i < c->num_listeners; i++) {
             const capsule_listener_t *l = &c->listeners[i];
             if (l->bind_port && l->bind_port != l->port) {
@@ -306,6 +311,9 @@ int capsule_decode(const uint8_t *buf, size_t len, capsule_t *out) {
                 break;
             case 8:
                 memcpy(out->rootfs, v, tl); out->rootfs[tl] = '\0';
+                break;
+            case 9:
+                if (tl == 1 && v[0] <= CAPSULE_KIND_MAX) out->kind = v[0];
                 break;
             case 32:
                 if (tl == 3 && v[0] < out->num_listeners)
