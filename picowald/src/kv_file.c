@@ -452,3 +452,16 @@ uint32_t picowal_list(picowal_t *h, uint16_t pack,
     }
     return n;
 }
+
+int picowal_foreach(picowal_t *h, uint16_t pack,
+                    picowal_visit_fn fn, void *ctx) {
+    if (!h || !fn) return -1;
+    for (uint32_t b = 0; b < IDX_BUCKETS; b++) {
+        for (idx_entry_t *e = h->buckets[b]; e; e = e->next) {
+            if (picowal_api_key_pack(e->key) != pack) continue;
+            int rc = fn(pack, picowal_api_key_card(e->key), ctx);
+            if (rc) return rc;
+        }
+    }
+    return 0;
+}

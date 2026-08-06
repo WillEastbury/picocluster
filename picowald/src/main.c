@@ -9,6 +9,10 @@
  *                           state file (default: probe via statvfs).
  *                           Must be a power of two in [512, 65536].
  *                           Ignored if the state file already exists.
+ *   --sock PATH             Unix-domain state API socket (default:
+ *                           /run/picocluster/state.sock) — the only
+ *                           supported way picohost/picoproxy reach
+ *                           cluster state.
  *   --listen IP:PORT        Admin HTTP bind (default: 127.0.0.1:17500)
  *   --wal-port PORT         UDP WAL bind (default: 8002, on 127.0.0.1)
  *   --wal-addr IP           UDP WAL bind addr (default: 127.0.0.1)
@@ -39,6 +43,9 @@
 
 #include "picowald.h"
 #include "internal.h"
+#include "raft.h"
+#include "cluster_ctrl.h"
+#include "fence_proto.h"
 
 static const char *DEFAULT_DATA       = "./state.db";
 static const char *DEFAULT_ADMIN_BIND = "127.0.0.1:17500";
@@ -70,14 +77,29 @@ static void print_help(FILE *f, const char *argv0) {
         "  --slot-size N          Slot size in bytes when creating a new state\n"
         "                         file (power of 2 in [512, 65536]; default:\n"
         "                         probe via statvfs). Ignored if file exists.\n"
+        "  --sock PATH            Unix-domain state API socket (default: %s)\n"
         "  --listen IP:PORT       Admin HTTP bind (default: %s)\n"
         "  --wal-addr IP          UDP WAL bind addr (default: %s)\n"
         "  --wal-port PORT        UDP WAL bind port (default: %u)\n"
+        "\n"
+        "Control-plane replication (clustering — off unless --cluster and the\n"
+        "fields below are given; the legacy UDP WAL is disabled while clustered\n"
+        "so it can never mutate replicated cluster packs):\n"
+        "  --cluster              Enable replicated control state (raft)\n"
+        "  --node-id ID           This node's stable identity (required)\n"
+        "  --cluster-listen IP:PORT   Raft transport bind/advertise (required)\n"
+        "  --cluster-key-file P   0600 shared HMAC key for replication auth\n"
+        "  --cluster-dir PATH     Raft meta/log/snapshot dir (default: <data>.raft)\n"
+        "  --cluster-sock PATH    Local control/status socket (default: %s)\n"
+        "  --fence-sock PATH      Data-fence check socket (default: %s)\n"
+        "  --cluster-bootstrap    Form a fresh single-voter cluster if no state\n"
+        "  --cluster-snap-threshold N  Log entries before compaction (default 512)\n"
         "  --version, -V          Print version and exit\n"
         "  --help,    -h          Print this help and exit\n",
         PICOWALD_VERSION_MAJOR, PICOWALD_VERSION_MINOR, PICOWALD_VERSION_PATCH,
         argv0,
-        DEFAULT_DATA, DEFAULT_ADMIN_BIND, DEFAULT_WAL_ADDR, DEFAULT_WAL_PORT);
+        DEFAULT_DATA, PICOWALD_STATE_SOCK_DEFAULT, DEFAULT_ADMIN_BIND, DEFAULT_WAL_ADDR, DEFAULT_WAL_PORT,
+        PCLUSTER_CTRL_SOCK_DEFAULT, PICOWALD_FENCE_SOCK_DEFAULT);
 }
 
 static int parse_bind(const char *s, char *out_ip, size_t ip_cap,
@@ -106,6 +128,7 @@ enum cli_mode {
 int main(int argc, char **argv) {
     const char *data_path        = DEFAULT_DATA;
     uint32_t slot_size_override  = 0;          /* 0 = probe / use stored */
+    const char *sock_path        = PICOWALD_STATE_SOCK_DEFAULT;
     char admin_ip[64]            = "127.0.0.1";
     uint16_t admin_port          = 17500;
     char wal_addr[64]            = "127.0.0.1";
@@ -113,6 +136,18 @@ int main(int argc, char **argv) {
     enum cli_mode mode           = CLI_RUN;
     const char *dump_pack        = NULL;
     const char *backup_path      = NULL;
+
+    /* Clustering (control-plane replication). Off unless --cluster. */
+    bool        cluster_enabled  = false;
+    bool        cluster_bootstrap= false;
+    const char *node_id          = NULL;
+    char        cl_ip[64]        = "";
+    uint16_t    cl_port          = 0;
+    const char *cluster_key_file = NULL;
+    const char *cluster_dir      = NULL;
+    const char *cluster_sock     = PCLUSTER_CTRL_SOCK_DEFAULT;
+    const char *fence_sock       = PICOWALD_FENCE_SOCK_DEFAULT;
+    uint32_t    snap_threshold   = 0;
 
     /* Default admin bind parses from DEFAULT_ADMIN_BIND so we keep
      * the literal in exactly one place. */
@@ -125,6 +160,7 @@ int main(int argc, char **argv) {
     static const struct option longopts[] = {
         {"data",      required_argument, 0, 'd'},
         {"slot-size", required_argument, 0, 'S'},
+        {"sock",      required_argument, 0, 's'},
         {"listen",    required_argument, 0, 'l'},
         {"wal-addr",  required_argument, 0, 'A'},
         {"wal-port",  required_argument, 0, 'P'},
@@ -132,6 +168,15 @@ int main(int argc, char **argv) {
         {"repair",    no_argument,       0, 'R'},
         {"dump-pack", required_argument, 0, 'D'},
         {"backup",    required_argument, 0, 'B'},
+        {"cluster",             no_argument,       0, 300},
+        {"node-id",             required_argument, 0, 301},
+        {"cluster-listen",      required_argument, 0, 302},
+        {"cluster-key-file",    required_argument, 0, 303},
+        {"cluster-dir",         required_argument, 0, 304},
+        {"cluster-sock",        required_argument, 0, 305},
+        {"cluster-bootstrap",   no_argument,       0, 306},
+        {"cluster-snap-threshold", required_argument, 0, 307},
+        {"fence-sock",          required_argument, 0, 308},
         {"version",   no_argument,       0, 'V'},
         {"help",      no_argument,       0, 'h'},
         {0,0,0,0},
@@ -153,6 +198,7 @@ int main(int argc, char **argv) {
             slot_size_override = (uint32_t)n;
             break;
         }
+        case 's': sock_path = optarg; break;
         case 'l':
             if (parse_bind(optarg, admin_ip, sizeof admin_ip,
                            &admin_port) != 0) {
@@ -182,6 +228,29 @@ int main(int argc, char **argv) {
         case 'R': mode = CLI_REPAIR; break;
         case 'D': mode = CLI_DUMP;   dump_pack = optarg; break;
         case 'B': mode = CLI_BACKUP; backup_path = optarg; break;
+        case 300: cluster_enabled = true; break;
+        case 301: node_id = optarg; break;
+        case 302:
+            if (parse_bind(optarg, cl_ip, sizeof cl_ip, &cl_port) != 0) {
+                fprintf(stderr, "picowald: bad --cluster-listen value: %s\n", optarg);
+                return 2;
+            }
+            break;
+        case 303: cluster_key_file = optarg; break;
+        case 304: cluster_dir = optarg; break;
+        case 305: cluster_sock = optarg; break;
+        case 306: cluster_bootstrap = true; break;
+        case 307: {
+            char *end = NULL;
+            unsigned long v = strtoul(optarg, &end, 10);
+            if (!end || *end != '\0' || v == 0 || v > UINT32_MAX) {
+                fprintf(stderr, "picowald: bad --cluster-snap-threshold: %s\n", optarg);
+                return 2;
+            }
+            snap_threshold = (uint32_t)v;
+            break;
+        }
+        case 308: fence_sock = optarg; break;
         case 'V':
             printf("picowald %d.%d.%d\n",
                    PICOWALD_VERSION_MAJOR, PICOWALD_VERSION_MINOR,
@@ -227,26 +296,84 @@ int main(int argc, char **argv) {
     }
 
     /* Stash the singleton for daemon-only protocol code (udp_wal /
-     * admin_http) to reach without plumbing the handle everywhere. */
+     * admin_http / state_api) to reach without plumbing the handle
+     * everywhere. */
     picowald_set_singleton(h);
 
-    if (picowald_udp_wal_start(wal_addr, wal_port) != 0) {
-        fprintf(stderr, "picowald: failed to bind UDP WAL on %s:%u: %s\n",
-                wal_addr, wal_port, strerror(errno));
-        picowal_close(h);
-        return 1;
+    /* Clustering: bring up replication before anything that serves
+     * mutations. While clustered the legacy UDP WAL stays down so it
+     * can never write authoritative (replicated) cluster packs. */
+    bool cluster_started = false;
+    bool ctrl_started = false;
+    bool fence_started = false;
+    char default_cluster_dir[600];
+    if (cluster_enabled) {
+        if (!node_id || !node_id[0] || cl_port == 0 || !cl_ip[0] ||
+            !cluster_key_file || !cluster_key_file[0]) {
+            fprintf(stderr, "picowald: --cluster requires --node-id, "
+                            "--cluster-listen IP:PORT and --cluster-key-file\n");
+            picowal_close(h);
+            return 2;
+        }
+        if (!cluster_dir) {
+            snprintf(default_cluster_dir, sizeof default_cluster_dir, "%s.raft", data_path);
+            cluster_dir = default_cluster_dir;
+        }
+        picoraft_config_t rcfg = {
+            .node_id = node_id, .listen_addr = cl_ip, .listen_port = cl_port,
+            .key_file = cluster_key_file, .dir = cluster_dir,
+            .bootstrap = cluster_bootstrap, .snap_threshold = snap_threshold, .sm = h,
+        };
+        if (picoraft_start(&rcfg) != 0) {
+            fprintf(stderr, "picowald: failed to start replication: %s\n", strerror(errno));
+            picowal_close(h);
+            return 1;
+        }
+        cluster_started = true;
+        if (picowald_cluster_ctrl_start(cluster_sock) != 0)
+            fprintf(stderr, "picowald: cluster control socket unavailable: %s\n",
+                    strerror(errno));
+        else
+            ctrl_started = true;
+        if (picowald_fence_api_start(fence_sock) != 0)
+            fprintf(stderr, "picowald: data-fence socket unavailable: %s\n",
+                    strerror(errno));
+        else
+            fence_started = true;
+    } else {
+        if (picowald_udp_wal_start(wal_addr, wal_port) != 0) {
+            fprintf(stderr, "picowald: failed to bind UDP WAL on %s:%u: %s\n",
+                    wal_addr, wal_port, strerror(errno));
+            picowal_close(h);
+            return 1;
+        }
     }
 
     if (picowald_admin_http_start(admin_ip, admin_port) != 0) {
         fprintf(stderr, "picowald: failed to bind admin HTTP on %s:%u: %s\n",
                 admin_ip, admin_port, strerror(errno));
-        picowald_udp_wal_stop();
+        if (cluster_started) { if (fence_started) picowald_fence_api_stop(); if (ctrl_started) picowald_cluster_ctrl_stop(); picoraft_stop(); }
+        else picowald_udp_wal_stop();
         picowal_close(h);
         return 1;
     }
 
-    fprintf(stderr, "picowald: ready  data=%s  wal=%s:%u  admin=%s:%u\n",
-            data_path, wal_addr, wal_port, admin_ip, admin_port);
+    if (picowald_state_api_start(sock_path) != 0) {
+        fprintf(stderr, "picowald: failed to bind state API socket %s: %s\n",
+                sock_path, strerror(errno));
+        picowald_admin_http_stop();
+        if (cluster_started) { if (fence_started) picowald_fence_api_stop(); if (ctrl_started) picowald_cluster_ctrl_stop(); picoraft_stop(); }
+        else picowald_udp_wal_stop();
+        picowal_close(h);
+        return 1;
+    }
+
+    if (cluster_started)
+        fprintf(stderr, "picowald: ready  data=%s  sock=%s  cluster=%s:%u  node=%s  admin=%s:%u\n",
+                data_path, sock_path, cl_ip, cl_port, node_id, admin_ip, admin_port);
+    else
+        fprintf(stderr, "picowald: ready  data=%s  sock=%s  wal=%s:%u  admin=%s:%u\n",
+                data_path, sock_path, wal_addr, wal_port, admin_ip, admin_port);
 
     /* Main loop — components run on their own threads; this thread
      * just waits for shutdown. */
@@ -255,8 +382,15 @@ int main(int argc, char **argv) {
     }
 
     fprintf(stderr, "picowald: shutdown requested\n");
+    picowald_state_api_stop();
     picowald_admin_http_stop();
-    picowald_udp_wal_stop();
+    if (cluster_started) {
+        if (fence_started) picowald_fence_api_stop();
+        if (ctrl_started) picowald_cluster_ctrl_stop();
+        picoraft_stop();
+    } else {
+        picowald_udp_wal_stop();
+    }
     picowal_close(h);
     return 0;
 }

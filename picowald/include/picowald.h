@@ -19,6 +19,13 @@
 #define PICOWALD_VERSION_MINOR 1
 #define PICOWALD_VERSION_PATCH 0
 
+/* Default path for the Unix-domain state API socket (see
+ * state_proto.h for the wire protocol and picowal_client.h for the
+ * client library picohost/picoproxy use to reach it). picowald is
+ * the only process that ever opens the backing state.db file;
+ * everyone else goes through this socket. */
+#define PICOWALD_STATE_SOCK_DEFAULT "/run/picocluster/state.sock"
+
 /* ------------------------------------------------------------ */
 /* Data model — matches picowal (pack/card) but extends limits  */
 /* on the in-process path.                                      */
@@ -128,6 +135,17 @@ picowal_api_status_t picowal_create_random(picowal_t *h, uint16_t pack,
                                            uint32_t *out_card);
 uint32_t             picowal_list(picowal_t *h, uint16_t pack,
                                   uint32_t *out_cards, uint32_t max_cards);
+
+/* Streaming enumeration — invoke `fn` for every card currently stored
+ * in `pack`, in unspecified order, with bounded memory and NO
+ * truncation (unlike picowal_list(), which stops filling at max_cards).
+ * The callback MUST NOT mutate the store during iteration. If `fn`
+ * returns non-zero, iteration stops early and that value is returned;
+ * otherwise 0 is returned after every card has been visited. Returns
+ * -1 on bad arguments. */
+typedef int (*picowal_visit_fn)(uint16_t pack, uint32_t card, void *ctx);
+int                  picowal_foreach(picowal_t *h, uint16_t pack,
+                                     picowal_visit_fn fn, void *ctx);
 
 /* Backwards-compatible no-handle API for in-tree daemon code that
  * holds a singleton (declared but only defined when not -DPICOWAL_LIB). */
