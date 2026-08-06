@@ -179,6 +179,8 @@ consumer added `crypto/` to its include path.
 | Change capsule spawn / hardening           | `picohost/src/supervisor.c`         |
 | Change zip-rootfs namespace execution       | `../picopod/src/main.c`             |
 | Change cert format                         | `picocert/src/picocert.c`           |
+| Change control-plane replication / consensus | `picowald/src/raft.c` (+ `raft.h`, `docs/control-replication.md`) |
+| Change the picohost↔picowald cluster channel | `picowald/src/raft_ctrl.c`, `picohost/src/cluster_link.c`, `picowald/include/cluster_ctrl.h` |
 | Add a new e2e test                         | `tests/e2e_*.sh`                    |
 
 ## Asking for help
